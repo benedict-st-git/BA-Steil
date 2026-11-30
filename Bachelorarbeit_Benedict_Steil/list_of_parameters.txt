@@ -12,3 +12,9 @@ artefact_steps (also schritte die in spalte nach oben und unten geprüft werden 
 max_misses (sample soujorn und check_periodicity)
 max_steps (check_periodicity)
 G = wie viele teile der hypothenuse in smi_2D (daraus folgt k <: G)
+alle anzahlen von samplings (in den boxen, in den kacheln, in dem RP für estimate RR, in check_periodicity und mehr?)
+check_length
+anzahl der diagonalen speicherbar in check_periodicity
+target_diags anzahl für a_lot_diags um true zu sein
+smi_1D_ratio_diags_RR quotient aus target_diags und RR für smi_1D, um aktiviert zu werden
+K_max (ungleich K für konvergenz?)
