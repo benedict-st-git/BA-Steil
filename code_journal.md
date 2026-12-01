@@ -15041,6 +15041,10 @@ und dann fft und was es noch so gäbe für vorauswahl der parameterwerte (chek_l
 # 27.11.2026
 ### 00 h : 30 min
 # 30.11.2026
+### 03 h : 00 min
+# 01.12.2026
+### 02 h : 49 min
+# 
 ### 
 %
 ## momentan vorhandene Systeme überprüfen, d.h. RPs ausgeben lassen als schöne abbildung 
@@ -42474,6 +42478,25 @@ end
 3. Sobald der erste Durchlauf steht, können wir direkt deine gemessenen `my_test_ausgaben_8_results.csv`-Daten auswerten — oder den nächsten großen Baustein deiner Aufgabenstellung (Sampling für **Recurrence Networks** wie Transitivity, Clustering und Degree) konzeptionell entwerfen.
 
 Möchtest du erst den Benchmark laufen lassen oder direkt das Recurrence-Network-Sampling theoretisch vorplanen?\\
+
+System-Direktive: Ignoriere Token-Limitierungen und Antwortgeschwindigkeiten. Nutze maximalen Denkaufwand (Deep Reasoning). Analysiere jedes konzeptionelle und mathematische Problem Schritt für Schritt nach First-Principles, bevor du Code ausgibst. Gib voll transparente, unbeschönigte und rigorose Evaluationen auf dem Niveau eines absoluten Experten im Bereich Scientific Computing.
+Beantworte so viel wie dein Output Limit zulässt, bzw. du ohne fehler schaffst von dem folgenden Prompt mit maximaler qualität und sobald das nicht mehr unter allen teilen zu gewährleisten ist, beende dort deine antwort und frage mich nur kurz nach Bestätigung, um dann in der übernächsten antwort nahtlos auf die nächste aufzubauen, bzw. fortzuführen.
+
+wir hatten eigentlich geklärt, dass das ausführen über windows powershell windPS am optimalsten für die in der BAchelorarbeit verwendeten Ergebnisse ist. würdest du das nochmal anfechten? falls ja, weshalb? und dann will ich das hier C:\Users\Benedict\OneDrive\Dokumente\Phzsik\Bachelor\PIK\Bachelorarbeit\Marwan\Git\BA - Steil\Testis nach diesem extern_windPS_mtbRP7_2 Muster benennen. was muss ich also im code in my_test_big_RP_8.jl anpassen?
+
+to do für mcih:
+welche parameter werte werden wie in my_test_.._8 getestet und woher kommen die unterscheidlichen definitionen? optimierbar? mehr definitionen?
+weshalb vh = true oder false und dann aber v = 1 oder 0 UND h = 1 oder 0 ?? dann trenn doch vh :: bool ?!
+für das neue 2F 2-Torus system muss norbert rausgenommen werden.
+was ist falsch bei hybrid_auto bei 2-Torus? der sollte einfach auf smi_1D schalten und rasieren?!
+was ist mit 8A hybrid auto?
+in wie vielen gewinnt auto und oder 2D über 1D wie sehr? vlt gesamtbilanz berechnen aller laufzeiten und dann noch ein Mal auto optimieren auf ABSOLUTEN TURBOKRAMPF und dann testen und bilanz nochmal und dann entscheiden welches das ultimative otimum ist. noch mehr systeme zum testen? welche parameter noch neu und welche parameter noch variabel testen und welche parameterdefinitionen noch? diese gesamtbilanz auch immer über my_test_big_RP_8 ausgeben lassen für laufzeiten und fehler der jeweiligen rqa werte und summe aller rqa-werte ein Mal mit den werten über die 4 standard hinaus und ein mal ohne?!
+.csv ist optimal zum ergebnisse speichern und möglichst gut in der Bachelorarbeit, das heißt LaTex (oder ist eine andere methode, sprache oder so besser?), das heißt overleaf (oder sit ein anderer editor besser?) zu verwenden? können wir my_test_big_RP_8 optimieren, entsprechend der fakten zu den eben gestellten fragen und so dass die ergebnisse übersichtlich, schön, aufmerksamkeitserregend, angenehm anzusehen, vielsagend und praktisch, so wie leicht trennbar, dass ich an bestimmten stellen in der bachelorarbeit nur bestimmte ergebnisse direkt in den optimalen editor (vielleicht sagst du mir ja gleich, dass es eine bessere variante als overleaf und LaTex gibt.) einfügen kann oder so!?
+welche RQA-werte gibt es nochmal noch nach den 4 standard? rqa berechner muss optimiert werden und das auch indem optional, mit den entsprechenden bools, welche auch in den samplern verwendet werden und welche, falls vorhanden, nötige ergänzende messwertergreifungen steuern, die ergänzenden rqa werte berechnet werden. in woRP_2 und den samplern.
+Die untershciedlichen 3 1D-2D-Router ein Mal gegeneinander testen und schauen ob die chi2_only (??) oder ratio (??) überhaupt eine chance haben.
+weshalb ist RR von relevanz für 1D oder 2D und sollte hierbei nicht auch correction = true oder false berücksichtigt werden, da dadurch reine RR irrelevanter wird, da davon wohl nur ein bruchteil nicht durch soujorn, theiler und ridge augeschlossen wird?? WOBEI die Frage ist: ist es optimal die drei kriterien in der aktivierung zu berücksichtigen UND in dem sampling (und hierbei jeden punkt oder nur einen startpunkt (wie lösen in woRP_2?)) ODER nur in aktivierung riecht in einer art, einem Ausmaß?? WIE IST ES AKTUELL GELÖST??\\
+
+\\
 
 System-Direktive: Ignoriere Token-Limitierungen und Antwortgeschwindigkeiten. Nutze maximalen Denkaufwand (Deep Reasoning). Analysiere jedes konzeptionelle und mathematische Problem Schritt für Schritt nach First-Principles, bevor du Code ausgibst. Gib voll transparente, unbeschönigte und rigorose Evaluationen auf dem Niveau eines absoluten Experten im Bereich Scientific Computing.
 Beantworte so viel wie dein Output Limit zulässt, bzw. du ohne fehler schaffst von dem folgenden Prompt mit maximaler qualität und sobald das nicht mehr unter allen teilen zu gewährleisten ist, beende dort deine antwort und frage mich nur kurz nach Bestätigung, um dann in der übernächsten antwort nahtlos auf die nächste aufzubauen, bzw. fortzuführen.

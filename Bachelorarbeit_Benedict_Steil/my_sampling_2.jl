@@ -1,102 +1,216 @@
 # ==============================================================================
+# my_sampling_2.jl
+# Optimierte, SVector-basierte Hybrid-RQA-Sampling-Suite
+#
+# Chronologische Struktur (Top-Down entlang des Ausführungsflusses):
+#   BLOCK 0: Master-Maske `hybrid_auto` (alle Parameter exponiert)
+#   BLOCK 1: Phase 1 — Basis-Helfer (sq_dist_svec, estimate_epsilon_sq_by_rr, estimate_W)
+#   BLOCK 2: Phase 2 — Periodizitäts- & Sparse-Diagonal-Check (check_periodicity_block)
+#   BLOCK 3: Phase 3 — Kern-Helfer (is_ridge, sample_vert_horiz_at_seed!, calc_rel_change)
+#                      & Uniform-Sampler (rand_sample_lfb_svec)
+#   BLOCK 4: Phase 4 — 0-Kosten 4-Zonen-RR- & χ²-Drift-Router (classify_rp_drift, estimate_RR_and_drift_svec)
+#   BLOCK 5: Phase 5 — 1D-Diagonal-SMI (activate_boxes_1D, smi_1D_lfb_svec)
+#   BLOCK 6: Phase 6 — 2D-Kachel-SMI (activate_tiles_2D, smi_2D_lfb_svec)
+#   BLOCK 7: Exakte O(N²)-Referenz (get_hist_woRP_2) & RQA-Auswertung (compute_rqa_measures)
+#   BLOCK 8: Dedizierte Benchmark-Wrapper (`hybrid1_smi_1D`, `hybrid1_smi_2D`)
+# ==============================================================================
+
+using Statistics
+using StaticArrays
+using Random
+
+
+# ==============================================================================
 # BLOCK 0: MASTER-MASKE — hybrid_auto
-# Chronologische 3-Wege-Architektur für alle realen und theoretischen Systeme:
-#   Phase 1: Basisgrößen definieren (ε², W_theiler, W_soujorn)
-#   Phase 2: Periodizitätscheck (strikt O(1))
-#   Phase 3: Falls periodisch -> direkt rand_sample_lfb_svec (spart 2000 RR-Proben!)
-#   Phase 4: Falls nicht periodisch -> 0-Kosten 4-Zonen-RR- & χ²-Drift-Prüfung
-#   Phase 5: Falls reiner Drift -> smi_1D_lfb_svec (Diagonalstreifen)
-#   Phase 6: Sonst -> smi_2D_lfb_svec (2D-Kacheln + >75%-Fallback auf rand_sample)
 # ==============================================================================
 """
-    hybrid_auto(x, ε, M; G=12, s=nothing, epsilon_quantile=false,
-                apply_artefact_correction=false, compute_vertical=false, rng=default_rng())
+    hybrid_auto(x, ε, M; kwargs...)
 
-Vollautomatischer, selbstadaptiver RQA-Sampler.
+Vollautomatischer, selbstadaptiver RQA-Sampler für alle realen und theoretischen Systeme.
+Alle internen Parameter sind als Keyword-Argumente exponiert, um sowohl im Produktiveinsatz
+(mit optimalen Defaults) als auch für systematische Sensitivitäts-Benchmarks zu dienen.
 
-Rückgabe:
-- `compute_vertical == false`: `(L_local, countAll_scaled)`
-- `compute_vertical == true` : `(L_local, V_local, countAll_scaled)`
+Rückgabe (abhängig von `compute_vertical` und `compute_horizontal`):
+- `(false, false)` -> `(L_local, countAll_scaled)`
+- `(true,  false)` -> `(L_local, V_local, countAll_scaled)`
+- `(false, true)`  -> `(L_local, H_local, countAll_scaled)`
+- `(true,  true)`  -> `(L_local, V_local, H_local, countAll_scaled)`
 """
 function hybrid_auto(
-    x::AbstractVector{<:SVector}, # Eingebettete Zeitreihe: 1D-Vektor aus N statischen Zustandsvektoren x[t] ∈ ℝ^dim
-    ε::T,                         # Phasenraum-Radius ε (generisch für Float64 oder Float32)
-    M::Int;                       # Maximale Anzahl an zu sammelnden diagonalen Linien (vor Konvergenz-Abbruch)
-    G::Int = 12,                  # 2D-Kachelgitter pro Achse (G=12 -> 78 Kacheln; skaleninvariant ~4.8% Overhead)
-    s::Union{Float64, Nothing} = nothing,     # Optionaler manueller 1D-Boxfaktor; `nothing` = skaleninvariantes B=64
-    epsilon_quantile::Bool = false,           # Optional: `true` schätzt ε² automatisch für globale Ziel-RR = 5%
-    apply_artefact_correction::Bool = false,  # Optional: `true` aktiviert Theiler-Ausschluss + Seed-Ridge-Filter
-    compute_vertical::Bool = false,           # Optional: `true` misst zusätzlich vertikale/horizontale Linien (LAM, TT)
-    rng::AbstractRNG = Random.default_rng()   # Optional: deterministischer RNG (z.B. MersenneTwister(42)) für Benchmarks
+    x::AbstractVector{<:SVector},                      # Eingebettete Zeitreihe: Vektor aus N Zuständen x[t] ∈ ℝ^dim
+    ε::T,                                              # Phasenraum-Schwellenwert ε (Float64 oder Float32)
+    M::Int;                                            # Maximale Anzahl diagonaler Linien vor Zwangsabbruch
+    # --- Optionale Hauptfunktionen (alle beliebig kombinierbar!) ---
+    epsilon_quantile::Bool = false,                    # true: bestimmt ε² automatisch über target_rr
+    apply_artefact_correction::Bool = false,           # true: Theiler-Fenster + Seed-Ridge-Filter für Diagonalen
+    compute_vertical::Bool = false,                    # true: misst zusätzlich unverzerrtes vertikales Histogramm V
+    compute_horizontal::Bool = false,                  # true: misst zusätzlich unverzerrtes horizontales Histogramm H
+    # --- Parameter für Quantil-ε² (Phase 1) ---
+    target_rr::Float64 = 0.05,                         # Ziel-RR für Quantil-Schätzung (z.B. 0.05 = 5%)
+    eps_samples::Int = 100000,                         # Stichprobenanzahl für estimate_epsilon_sq_by_rr
+    # --- Parameter für Theiler- & Sojourn-Fenster (Phase 1) ---
+    W_theiler::Union{Int, Nothing} = nothing,          # Manuelles W_theiler (nothing -> automatisch über estimate_W)
+    W_soujorn::Union{Int, Nothing} = nothing,          # Manuelles W_soujorn (nothing -> max(3, W_theiler))
+    W_samples::Int = 5,                                # Anzahl Stichproben für Median-Schätzung in estimate_W
+    sojourn_max_misses::Int = 3,                       # Lückentoleranz beim Rückwärtslauf in sample_sojourn_time                                       ??
+    # --- Parameter für Artefaktkorrektur (is_ridge) ---
+    artefact_steps::Int = 1,                           # Geprüfte Nachbarn ober-/unterhalb in Spalte j (1=glatt, 2=stark verrauscht)                    ??
+    # --- Parameter für Periodizitäts- & Sparse-Diag-Check (Phase 2) ---
+    check_length::Union{Int, Nothing} = nothing,       # Mindestlänge langer Diagonale (nothing -> clamp(N÷20, 15, 100))
+    period_max_misses::Int = 3,                        # Max. weiße Pixel am Stück beim Periodizitätscheck
+    period_equidistance_error::Int = 2,                # Erlaubte Abweichung ±Pixel zwischen Periodenabständen
+    max_fails::Int = 80,                               # Max. abgebrochene Linien vor schnellem Rausch-Abbruch
+    max_steps::Int = 2500,                             # Harter O(1)-Spaltendeckel links der LOI
+    max_diags_check::Int = 5,                          # Max. gespeicherte lange Diagonalen im Check (3..16)
+    # --- Parameter für 1D-vs-2D-Router (Phase 4) ---
+    routing_mode::Symbol = :auto_chi2_gap,             # :auto_chi2_gap | :chi2_only | :ratio_only                                                      ?? 
+    rr_samples::Int = 2000,                            # Proben in estimate_RR_and_drift_svec (Sweet Spot: 2000)
+    far_zone_frac::Float64 = 0.30,                     # Schwelle zwischen Nahband (<30% L_tri) & Fernzone (>=30% L_tri)
+    far_near_ratio_thresh::Float64 = 0.35,             # Max. erlaubtes Verhältnis p_far / p_near für Drift                                             ??
+    chi2_far_near_crit::Float64 = 6.635,               # χ²-Schwelle für Far < Near (df=1, α=0.01)                                                      ??
+    chi2_near_crit::Float64 = 5.991,                   # χ²-Schwelle für Stationarität entlang LOI (df=2, α=0.05)                                       ??
+    sparse_gap_factor::Float64 = 2.0,                  # Mindest-Gap langer Diagonalen in Vielfachen einer 1D-Boxbreite                                 ??
+    min_sparse_diags::Int = 2,                         # Mindestzahl gefundener langer Diagonalen für Gap-Trigger
+    sparse_rr_thresh::Float64 = 0.05,                  # Max. globale RR, damit Gap-Trigger smi_1D aktiviert (2-Torus/SNA)                              ??
+    target_diags::Int = 3,                             # Testparameter für :ratio_only (Mindestzahl langer Diagonalen)
+    smi_1D_ratio_diags_RR::Float64 = 40.0,             # Testparameter für :ratio_only (Schwelle long_lines / estimated_RR)
+    # --- Parameter für SMI-1D & SMI-2D (Phase 5 & 6) ---
+    B_1D::Int = 64,                                    # Feste skaleninvariante Boxanzahl für smi_1D (~3.9% Overhead)
+    s::Union{Float64, Nothing} = nothing,              # Optionaler alter Box-Faktor (überschreibt B_1D mit M*s, falls != nothing)
+    G::Int = 12,                                       # Gitterteile pro Achse in smi_2D (G=12 -> 78 Kacheln, ~4.8% Overhead)
+    K_min_probes::Int = 8,                             # Mindest-Aktivierungsproben pro Box/Kachel
+    K_max_probes::Int = 500,                           # Obergrenze Aktivierungsproben (500 verhindert RR-Bias bei RR=0.005!)
+    probe_confidence_factor::Float64 = 2.5,            # Konfidenzexponent: 1 - exp(-2.5) ≈ 91.8% Aktivierungssicherheit
+    fallback_active_frac::Float64 = 0.75,              # Ab >75% aktiver Fläche -> Fallback auf wurzelfreies rand_sample
+    max_search_factor::Int = 200,                      # Notausstiegs-Faktor: max_searches = max(M * factor, 2 * eff_pairs)
+    # --- Parameter für Konvergenz-Abbruch ---
+    K_conv::Int = 50,                                  # Konvergenz-Prüfintervall (alle K_conv gefundene Linien)
+    W_conv::Int = 5,                                   # Fenstergröße des Konvergenz-Ringpuffers
+    tol::Float64 = 1e-3,                               # Relative Konvergenz-Toleranz für DET und L
+    min_samples::Int = 500,                            # Mindestanzahl gefundener Linien vor erster Konvergenzprüfung
+    # --- RNG & Diagnose ---
+    rng::AbstractRNG = Random.default_rng(),           # Zufallsgenerator (für Reproduzierbarkeit z.B. MersenneTwister(42))
+    route_out::Union{Base.RefValue{Symbol}, Nothing} = nothing # Optional: speichert gewählten Pfad (:periodic_rand, :smi_1D, :smi_2D, :fallback_rand)
 ) where {T<:AbstractFloat}
 
-    # --- PHASE 1: Basisgrößen einmalig definieren ---
-    N = length(x) # Länge der Zeitreihe (Anzahl der Phasenraum-Zustände)
+    # --- PHASE 1: Basisgrößen definieren ---
+    N = length(x) # Anzahl der Zeitpunkte der eingebetteten Zeitreihe
 
-    # Schwellenwert quadrieren, damit der gesamte Code ohne teure sqrt() bei Distanzprüfungen auskommt:
-    if epsilon_quantile
-        target_rr = 0.05
-        # T(...) garantiert Typstabilität (Float32 bleibt Float32, Float64 bleibt Float64):
-        ε2 = T(estimate_epsilon_sq_by_rr(rng, x, target_rr; samples=100000))
+    # Quadrierter Schwellenwert ε² vermeidet Millionen teurer sqrt()-Aufrufe bei Distanzprüfungen:
+    ε2 = if epsilon_quantile
+        T(estimate_epsilon_sq_by_rr(rng, x, target_rr; samples=eps_samples))
     else
-        ε2 = ε^2
+        ε^2
     end
 
-    # Theiler-Fenster W_theiler (typische Verweilzeit nahe LOI) direkt mit ε² schätzen (nur 5 kurze Walks):
-    W_theiler = estimate_W(rng, x, ε2)
-    # Sojourn-Sprungweite für den Periodizitätscheck (mind. 3 Pixel, um Banddicken sauber zu überspringen):
-    W_soujorn = max(3, W_theiler)
+    # Theiler-Fenster (Autokorrelations-/Verweilzeit) und Sojourn-Sprungweite bestimmen:
+    W_t = W_theiler !== nothing ? W_theiler : estimate_W(rng, x, ε2; n_samples=W_samples, max_misses=sojourn_max_misses)
+    W_s = W_soujorn !== nothing ? W_soujorn : max(3, W_t)
 
-    # Parameter für den deterministischen O(1)-Periodizitätscheck:
-    check_length = clamp(N ÷ 20, 15, 100) # Mindestlänge einer langen Diagonale (5% von N, geklemmt auf 15..100)
-    max_misses = 3                        # Max. 3 weiße Pixel am Stück (toleriert leichtes Rauschen in der Heuristik)
-    period_equidistance_error = 2         # Erlaubte Diskretisierungsabweichung ±2 Pixel zwischen Periodenabständen
-    max_fails = 45                        # Fester Fast-Abort-Deckel (macht 2000-Sample-RR-Schätzung VOR dem Check überflüssig!)
+    # Effektive Mindestlänge einer "langen" Diagonale im Periodizitätscheck:
+    cl = check_length !== nothing ? check_length : clamp(N ÷ 20, 15, 100)
 
-    # --- PHASE 2 & 3: Periodizitätscheck -> falls periodisch, sofort wurzelfreies rand_sample ---
-    is_periodic = check_periodicity_block(
-        x, N, check_length, max_misses, period_equidistance_error, W_soujorn, max_fails, ε2
+    # --- PHASE 2 & 3: O(1)-Periodizitäts- & Sparse-Diagonal-Check ---
+    # Läuft VOR der 2000-Proben-RR-Sonde -> periodische Systeme sparen den gesamten RR-Check!
+    is_periodic, has_sparse_long_diags, n_long_diags, _mean_gap = check_periodicity_block(
+        x, N, cl, period_max_misses, period_equidistance_error, W_s, max_fails, ε2;
+        max_steps=max_steps, max_diags_check=max_diags_check,
+        B_1D=B_1D, sparse_gap_factor=sparse_gap_factor, min_sparse_diags=min_sparse_diags
     )
+
     if is_periodic
-        # Periodische Systeme sparen die komplette 2000-Proben-RR-Sonde und springen direkt ins Folding!
-        return rand_sample_lfb_svec(rng, x, ε2, M, W_theiler, apply_artefact_correction, compute_vertical)
+        # Periodisches System erkannt -> 0 Box-Overhead, direkt wurzelfreies Branchless Triangle-Folding!
+        if route_out !== nothing; route_out[] = :periodic_rand; end
+        return rand_sample_lfb_svec(
+            rng, x, ε2, M, W_t, apply_artefact_correction;
+            artefact_steps=artefact_steps,
+            compute_vertical=compute_vertical,
+            compute_horizontal=compute_horizontal,
+            K_conv=K_conv, W_conv=W_conv, tol=tol, min_samples=min_samples,
+            max_search_factor=max_search_factor
+        )
     end
 
-    # --- PHASE 4: 4-Zonen-RR- & χ²-Drift-Prüfung (läuft NUR für nicht-periodische Systeme!) ---
-    # Wenn vertikale Maße aktiv sind, dürfen wir in der Sonde/Aktivierung NICHT mit `is_ridge` filtern,
-    # weil rein vertikale (laminare) Blöcke sonst durch den Diagonal-Ridge-Test weggefiltert würden:
-    filter_ridge_on_probe = apply_artefact_correction && !compute_vertical
+    # --- PHASE 4: 0-Kosten 4-Zonen-RR- & χ²-Drift-Prüfung (nur für nicht-periodische Systeme!) ---
+    # WICHTIG: Bei aktivem Vertikal-/Horizontal-Caching dürfen wir Boxen/Sonde NICHT über is_ridge filtern,
+    # weil rein vertikale laminare Blöcke sonst durch den Diagonal-Ridge-Filter verloren gingen.
+    need_vh = compute_vertical || compute_horizontal
+    filter_ridge_on_probe = apply_artefact_correction && !need_vh
 
     rr_probe, is_pure_drift = estimate_RR_and_drift_svec(
-        rng, x, ε2, W_theiler, apply_artefact_correction, filter_ridge_on_probe
+        rng, x, ε2, W_t, apply_artefact_correction, filter_ridge_on_probe;
+        artefact_steps=artefact_steps,
+        rr_samples=rr_samples,
+        far_zone_frac=far_zone_frac,
+        far_near_ratio_thresh=far_near_ratio_thresh,
+        chi2_far_near_crit=chi2_far_near_crit,
+        chi2_near_crit=chi2_near_crit
     )
-    # Bei Quantil-ε ohne Artefaktkorrektur ist die wahre globale RR exakt 0.05 (genauer als 2000er-Sonde):
-    estimated_RR = (epsilon_quantile && !apply_artefact_correction) ? 0.05 : rr_probe
 
-    # --- PHASE 5 & 6: Routing zwischen 1D-Diagonal-SMI (Drift) und 2D-Kachel-SMI (Rest + Fallback) ---
-    if is_pure_drift
-        # Statistisch bestätigter, zeitlich stationärer Drift -> 1D-Diagonalstreifen schmiegen sich eng ans Band!
-        return smi_1D_lfb_svec(rng, x, ε2, M, estimated_RR, s, W_theiler, apply_artefact_correction, compute_vertical)
+    # Falls Quantil-ε ohne Artefaktkorrektur genutzt wurde, kennen wir die wahre globale RR exakt (= target_rr):
+    estimated_RR = (epsilon_quantile && !apply_artefact_correction) ? target_rr : rr_probe
+
+    # --- PHASE 5 & 6: Routing-Entscheidung zwischen smi_1D und smi_2D ---
+    use_1D = if routing_mode === :auto_chi2_gap
+        # Standard (First-Principles-Optimum):
+        # 1) Statistisch gesicherter, stationärer Drift (χ²) ODER
+        # 2) Spärliche lange Diagonalen mit großen weißen Lücken (z.B. quasi-periodischer 2-Torus / SNA)
+        is_pure_drift || (has_sparse_long_diags && estimated_RR < sparse_rr_thresh)
+    elseif routing_mode === :chi2_only
+        # Reiner 4-Zonen-χ²-Test ohne Gap-Erweiterung (zum Vergleich in Benchmarks)
+        is_pure_drift
+    elseif routing_mode === :ratio_only
+        # Testvariante deines Ratio-Kriteriums: a_lot_diags && (n_long_diags / RR >= smi_1D_ratio_diags_RR)
+        a_lot_diags = n_long_diags >= target_diags
+        a_lot_diags && (n_long_diags / max(estimated_RR, 1e-6) >= smi_1D_ratio_diags_RR)
     else
-        # Regimewechsel, A-B-A-Rückkehr, Geysir-Bursts, weiße Bänder & homogenes Chaos/Rauschen
-        # (schaltet bei >75% aktiver Kachelfläche automatisch intern auf rand_sample_lfb_svec um!)
-        return smi_2D_lfb_svec(rng, x, ε2, M, estimated_RR, G, W_theiler, apply_artefact_correction, compute_vertical)
+        throw(ArgumentError("Unbekannter routing_mode: $routing_mode (erlaubt: :auto_chi2_gap, :chi2_only, :ratio_only)"))
+    end
+
+    if use_1D
+        if route_out !== nothing; route_out[] = :smi_1D; end
+        return smi_1D_lfb_svec(
+            rng, x, ε2, M, estimated_RR, s, W_t, apply_artefact_correction;
+            artefact_steps=artefact_steps,
+            compute_vertical=compute_vertical,
+            compute_horizontal=compute_horizontal,
+            B_1D=B_1D, K_min_probes=K_min_probes, K_max_probes=K_max_probes,
+            probe_confidence_factor=probe_confidence_factor,
+            fallback_active_frac=fallback_active_frac,
+            K_conv=K_conv, W_conv=W_conv, tol=tol, min_samples=min_samples,
+            max_search_factor=max_search_factor,
+            route_out=route_out
+        )
+    else
+        if route_out !== nothing; route_out[] = :smi_2D; end
+        return smi_2D_lfb_svec(
+            rng, x, ε2, M, estimated_RR, G, W_t, apply_artefact_correction;
+            artefact_steps=artefact_steps,
+            compute_vertical=compute_vertical,
+            compute_horizontal=compute_horizontal,
+            K_min_probes=K_min_probes, K_max_probes=K_max_probes,
+            probe_confidence_factor=probe_confidence_factor,
+            fallback_active_frac=fallback_active_frac,
+            K_conv=K_conv, W_conv=W_conv, tol=tol, min_samples=min_samples,
+            max_search_factor=max_search_factor,
+            route_out=route_out
+        )
     end
 end
 
 
 # ==============================================================================
-# BLOCK 1: BASIS-HILFSFUNKTIONEN FÜR PHASE 1 (Distanz, Quantil-ε², Theiler-W)
+# BLOCK 1: PHASE 1 — BASIS-HILFSFUNKTIONEN (Distanz, Quantil-ε², Theiler-W)
 # ==============================================================================
 
 """
     sq_dist_svec(x, i, j)
 
-Quadrierte euklidische Distanz ||x[i] - x[j]||₂² zwischen den Zuständen zu Zeitpunkten i und j.
+Berechnet die quadrierte euklidische Distanz ||x[i] - x[j]||₂² zweier Phasenraumzustände.
 """
 @inline function sq_dist_svec(x::AbstractVector{<:SVector}, i::Int, j::Int)
-    # x[i] liest alle `dim` Koordinaten von Zeitpunkt i am Stück aus dem L1-Cache in SIMD-Register.
-    # Julia rollt `sum(abs2, p_i - p_j)` zur Compile-Zeit komplett ohne Schleife aus (0 Overhead).
+    # Jedes Element x[t] ist ein SVector{dim, T}, dessen Koordinaten zusammenhängend im L1-Cache liegen.
+    # Julia entrollt `sum(abs2, p_i - p_j)` zur Compile-Zeit in direkte SIMD-Registerbefehle (0 Schleifen-Overhead).
     @inbounds p_i = x[i]
     @inbounds p_j = x[j]
     return sum(abs2, p_i - p_j)
@@ -105,25 +219,28 @@ end
 """
     estimate_epsilon_sq_by_rr(rng, x, target_rr; samples=100000)
 
-Bestimmt ε² so, dass die globale Rekurrenzrate im oberen Dreieck `target_rr` (z.B. 5%) beträgt.
+Bestimmt ε² so, dass die globale Rekurrenzrate im oberen Dreieck `target_rr` (z.B. 0.05) beträgt.
 Nutzt wurzelfreies Branchless Triangle-Folding und in-place Quickselect (`quantile!`) in O(samples).
 """
 function estimate_epsilon_sq_by_rr(
     rng::AbstractRNG,
-    x::AbstractVector{<:SVector{D, T}}, # Extrahiert Dimension D und Zahlentyp T (Float32/Float64) im Funktionskopf
-    target_rr::Float64;                 # Wahrscheinlichkeit ∈ (0, 1) -> immer Float64
+    x::AbstractVector{<:SVector{D, T}}, # Extrahiert Dimension D und Zahlentyp T (Float32/Float64)
+    target_rr::Float64;                 # Ziel-Wahrscheinlichkeit ∈ (0, 1) -> immer Float64
     samples::Int = 100000
 ) where {D, T<:AbstractFloat}
     N = length(x)
-    L_tri = N - 1                       # Globales Quantil über alle Paare mit i - j >= 1 (ohne LOI)
-    total_pairs = (N * L_tri) >> 1      # Exakte Paar-Anzahl N*(N-1)/2 per schnellem Bitshift
+    L_tri = N - 1                       # Alle Paare im oberen Dreieck (i - j >= 1, ohne LOI)
+    total_pairs = (N * L_tri) >> 1      # Exakte Paarzahl N*(N-1)/2 per schnellem Bitshift
     actual_samples = min(samples, total_pairs)
+    if actual_samples < 1
+        return zero(T)
+    end
 
-    # Allokiert exakt im Zahlentyp T der Zeitreihe (spart 50% RAM bei Float32):
+    # Allokiert im exakten Datentyp T von x (spart 50% Speicher bei Float32):
     D2_samples = Vector{T}(undef, actual_samples)
 
     @inbounds for k in 1:actual_samples
-        # Branchless Triangle-Folding für min_dist = 1 (0% Rejection, 100% Gleichverteilung):
+        # Branchless Triangle-Folding auf dem Rechteck L_tri × (L_tri + 1) für min_dist = 1:
         a = rand(rng, 1:L_tri)
         b = rand(rng, 1:(L_tri + 1))
         is_upper = a < b
@@ -132,27 +249,27 @@ function estimate_epsilon_sq_by_rr(
         D2_samples[k] = sq_dist_svec(x, i, j)
     end
 
-    # `quantile!` findet das Quantil in-place in O(actual_samples) statt O(n log n) für volle Sortierung:
+    # In-place Quickselect in O(actual_samples) statt O(n log n) für volle Sortierung:
     return quantile!(D2_samples, target_rr)
 end
 
 """
-    sample_sojourn_time(rng, x, ε2, N) & estimate_W(rng, x, ε2)
+    sample_sojourn_time(rng, x, ε2, N; max_misses=3)
 
-Schätzt die charakteristische Verweilzeit (Theiler-Fenster W_theiler) als Median aus 5 zufälligen
-Rückwärts-Läufen weg von der Hauptdiagonale (LOI).
+Misst von einem zufälligen Punkt `idx` auf der LOI zeitlich rückwärts die Verweilzeit
+in der ε-Umgebung (bis mehr als `max_misses` weiße Pixel am Stück auftreten).
 """
 @inline function sample_sojourn_time(
     rng::AbstractRNG,
     x::AbstractVector{<:SVector},
     ε2::T,
-    N::Int
+    N::Int;
+    max_misses::Int = 3
 ) where {T<:AbstractFloat}
-    idx = rand(rng, 2:N) # Zufälliger Startpunkt auf der Hauptdiagonale (LOI)
+    idx = rand(rng, 2:N) # Zufälliger Referenzzeitpunkt auf der Hauptdiagonale
     misses = 0
-    j = idx - 1          # Wir wandern zeitlich rückwärts von idx weg (1 statt 3 Laufvariablen)
+    j = idx - 1          # Einziger Laufindex rückwärts (minimaler CPU-Registerdruck)
     last_black_W = 0
-    max_misses = 3       # Toleriert kurze Rausch-Lücken im ε-Schlauch
 
     @inbounds while misses <= max_misses && j >= 1
         if sq_dist_svec(x, idx, j) <= ε2
@@ -166,34 +283,59 @@ Rückwärts-Läufen weg von der Hauptdiagonale (LOI).
     return last_black_W
 end
 
+"""
+    estimate_W(rng, x, ε2; n_samples=5, max_misses=3) -> Int
+
+Schätzt das Theiler-Fenster W_theiler als robusten Median aus `n_samples` unabhängigen Verweilzeit-Läufen.
+"""
 @inline function estimate_W(
     rng::AbstractRNG,
     x::AbstractVector{<:SVector},
-    ε2::T
+    ε2::T;
+    n_samples::Int = 5,
+    max_misses::Int = 3
 ) where {T<:AbstractFloat}
     N = length(x)
     if N < 2
         return 0
     end
-    # 5 unabhängige Stichproben auf einem stack-allokierten SVector (0 Heap-Allokation!) -> Median glättet Ausreißer:
-    w1 = sample_sojourn_time(rng, x, ε2, N)
-    w2 = sample_sojourn_time(rng, x, ε2, N)
-    w3 = sample_sojourn_time(rng, x, ε2, N)
-    w4 = sample_sojourn_time(rng, x, ε2, N)
-    w5 = sample_sojourn_time(rng, x, ε2, N)
-    return round(Int, median(SVector(w1, w2, w3, w4, w5)))
+    # Zero-Allocation Fast-Path für den Standardfall n_samples == 5 (komplett auf dem Stack):
+    if n_samples == 5
+        w1 = sample_sojourn_time(rng, x, ε2, N; max_misses=max_misses)
+        w2 = sample_sojourn_time(rng, x, ε2, N; max_misses=max_misses)
+        w3 = sample_sojourn_time(rng, x, ε2, N; max_misses=max_misses)
+        w4 = sample_sojourn_time(rng, x, ε2, N; max_misses=max_misses)
+        w5 = sample_sojourn_time(rng, x, ε2, N; max_misses=max_misses)
+        return round(Int, median(SVector(w1, w2, w3, w4, w5)))
+    end
+    # Allgemeiner Pfad für beliebige n_samples (z.B. Parameter-Sweep in Benchmarks):
+    ws = Vector{Int}(undef, max(1, n_samples))
+    @inbounds for k in eachindex(ws)
+        ws[k] = sample_sojourn_time(rng, x, ε2, N; max_misses=max_misses)
+    end
+    return round(Int, median!(ws))
 end
 
 
 # ==============================================================================
-# BLOCK 2: PHASE 2 — PERIODIZITÄTSCHECK (check_periodicity_block)
+# BLOCK 2: PHASE 2 — PERIODIZITÄTS- & SPARSE-DIAGONAL-CHECK
 # ==============================================================================
 """
     check_periodicity_block(x, N, check_length, max_misses, period_equidistance_error,
-                            W_soujorn, max_fails, ε2; max_steps=2500) -> Bool
+                            W_soujorn, max_fails, ε2;
+                            max_steps=2500, max_diags_check=5, B_1D=64,
+                            sparse_gap_factor=2.0, min_sparse_diags=2)
 
-Prüft in strikt O(1) Rechenzeit entlang der Zeile `i = N - check_length` links der LOI,
-ob mindestens 3 lange diagonale Linien (>= `check_length`) in äquidistantem Abstand vorliegen.
+Scannt entlang der Zeile `i = N - check_length` maximal `max_steps` Spalten links der LOI (strikt O(1))
+und sucht nach langen Diagonalen (>= `check_length`).
+
+Rückgabe als 4-Tupel `(is_periodic, has_sparse_long_diags, long_lines, mean_diag_gap)`:
+- `is_periodic`           : true, sobald 3 äquidistante lange Diagonalen unter bis zu `max_diags_check` gefunden wurden.
+- `has_sparse_long_diags` : true, falls nicht periodisch, aber >= `min_sparse_diags` lange Diagonalen mit einem
+                            mittleren Abstand > `sparse_gap_factor * (N / (2 * B_1D))` gefunden wurden
+                            (erkennbar: zwischen den Diagonalen liegen ganze leere 1D-Boxen -> 2-Torus/SNA!).
+- `long_lines`            : Anzahl gefundener langer Diagonalen (für Diagnose & `:ratio_only`-Modus).
+- `mean_diag_gap`         : Mittlerer Abstand zwischen den gefundenen langen Diagonalen.
 """
 @inline function check_periodicity_block(
     x::AbstractVector{<:SVector},
@@ -204,24 +346,33 @@ ob mindestens 3 lange diagonale Linien (>= `check_length`) in äquidistantem Abs
     W_soujorn::Int,
     max_fails::Int,
     ε2::T;
-    max_steps::Int = 2500 # Harter O(1)-Deckel: verhindert O(N)-Durchlauf bei komplett weißer Endzeile (Drift/Regime)
+    max_steps::Int = 2500,
+    max_diags_check::Int = 5,
+    B_1D::Int = 64,
+    sparse_gap_factor::Float64 = 2.0,
+    min_sparse_diags::Int = 2
 ) where {T<:AbstractFloat}
+    # Stack-allokierter Puffer für bis zu 16 Diagonal-IDs (0 Heap-Allokationen!):
+    max_d = clamp(max_diags_check, 3, 16)
+    d_buf = MVector{16, Int}(undef)
     long_lines = 0
-    d1 = d2 = d3 = d4 = d5 = -1 # Gefundene Diagonal-IDs d = i - current (bis zu 5 für 2 Störlinien-Puffer)
-    d12 = d23 = d34 = d45 = d13 = d24 = d14 = d15 = d25 = d35 = 0
 
-    i = N - check_length                  # Oberste Zeile, die noch `check_length` Schritte nach oben zulässt
-    current = i - W_soujorn               # Start links der LOI (mit Abstand W_soujorn >= 3)
-    min_col = max(1, current - max_steps) # Maximal 2500 Spalten scannen (deckt Perioden bis T ≈ 800 sicher ab)
+    i = N - check_length                  # Oberste Zeile mit mindestens `check_length` Platz nach oben
+    if i < 2
+        return false, false, 0, 0.0
+    end
+    start_col = i - W_soujorn             # Start links der LOI (überspringt LOI-Banddicke W_soujorn >= 3)
+    current = start_col
+    min_col = max(1, current - max_steps) # Harter O(1)-Deckel gegen O(N)-Degradation bei weißer Endzeile
     failed_attempts = 0
 
     @inbounds while current >= min_col
         if failed_attempts >= max_fails
-            return false # Schneller Abbruch bei Rauschen / Chaos nach 45 kurzen/abgebrochenen Linien
+            break # Schneller Abbruch bei Rauschen / Chaos -> unten noch Gap-Auswertung für bisherige Funde
         end
 
         if sq_dist_svec(x, i, current) <= ε2
-            # Schwarzer Punkt auf Zeile i gefunden -> verfolge Diagonale `check_length` Schritte nach rechts oben:
+            # Schwarzer Punkt auf Zeile i -> prüfe ob Diagonale mindestens `check_length` anhält:
             is_long_line = true
             misses = 0
             for offset in 1:check_length
@@ -229,7 +380,7 @@ ob mindestens 3 lange diagonale Linien (>= `check_length`) in äquidistantem Abs
                     misses += 1
                     if misses >= max_misses
                         is_long_line = false
-                        failed_attempts += 1 # Zählt jeden Fehlschlag (wichtig für schnellen Abbruch auf Rauschen!)
+                        failed_attempts += 1 # Jede abgebrochene Linie zählt für schnellen Rausch-Abbruch
                         break
                     end
                 else
@@ -238,42 +389,32 @@ ob mindestens 3 lange diagonale Linien (>= `check_length`) in äquidistantem Abs
             end
 
             if is_long_line
-                d = i - current # Diagonal-ID (= Zeitabstand zur LOI)
-                # Sprung `current -= W_soujorn` verlässt die physische Banddicke in O(1) ohne weitere sq_dist-Aufrufe!
-                if long_lines == 0
-                    long_lines += 1; d1 = d; current -= W_soujorn
-                elseif long_lines == 1
-                    long_lines += 1; d2 = d; current -= W_soujorn
-                elseif long_lines == 2
-                    long_lines += 1; d3 = d; current -= W_soujorn
-                    d12 = d1 - d2; d23 = d2 - d3
-                    # Äquidistanz-Prüfung: |T1 - T2| <= ±2 Pixel => periodisch!
-                    if abs(d12 - d23) <= period_equidistance_error
-                        return true
+                # Da `current` nach links läuft (fällt), steigt `d_new = i - current` streng monoton: d_1 < d_2 < ...
+                d_new = i - current
+                long_lines += 1
+                d_buf[long_lines] = d_new
+
+                # Sobald >= 3 lange Diagonalen vorliegen, prüfe alle Tripel (d_a, d_b, d_new) mit a < b < long_lines:
+                # Toleriert automatisch bis zu (max_d - 3) Stör-Diagonalen (für max_d = 5 also bis zu 2 Störlinien)!
+                if long_lines >= 3
+                    for a in 1:(long_lines - 2)
+                        da = d_buf[a]
+                        for b in (a + 1):(long_lines - 1)
+                            db = d_buf[b]
+                            if abs((db - da) - (d_new - db)) <= period_equidistance_error
+                                # 3 äquidistante lange Diagonalen bestätigt -> streng periodisch!
+                                return true, false, long_lines, Float64(d_new - db)
+                            end
+                        end
                     end
-                elseif long_lines == 3
-                    long_lines += 1; d4 = d; current -= W_soujorn
-                    d34 = d3 - d4; d24 = d2 - d4; d13 = d1 - d3
-                    # Puffer für max. 1 Stör-Diagonale unter den ersten 4 gefundenen langen Linien:
-                    if (abs(d12 - d24) <= period_equidistance_error) ||
-                       (abs(d13 - d34) <= period_equidistance_error) ||
-                       (abs(d23 - d34) <= period_equidistance_error)
-                        return true
-                    end
-                elseif long_lines == 4
-                    long_lines += 1; d5 = d; current -= W_soujorn
-                    d15 = d1 - d5; d25 = d2 - d5; d35 = d3 - d5; d45 = d4 - d5
-                    # Puffer für max. 2 Stör-Diagonalen unter den ersten 5 gefundenen langen Linien:
-                    if (abs(d12 - d25) <= period_equidistance_error) ||
-                       (abs(d13 - d35) <= period_equidistance_error) ||
-                       (abs(d14 - d45) <= period_equidistance_error) ||
-                       (abs(d23 - d35) <= period_equidistance_error) ||
-                       (abs(d24 - d45) <= period_equidistance_error) ||
-                       (abs(d34 - d45) <= period_equidistance_error)
-                        return true
-                    else
-                        return false # 5 lange Diagonalen ohne gemeinsame Periode -> nicht periodisch
-                    end
+                end
+
+                # O(1)-Sprung über die physische Banddicke W_soujorn (verhindert Doppelzählung desselben Bandes):
+                current -= W_soujorn
+
+                # Maximale Anzahl zu prüfender Diagonalen erreicht, aber keine Periodizität gefunden:
+                if long_lines >= max_d
+                    break
                 end
             else
                 current -= 1
@@ -282,46 +423,80 @@ ob mindestens 3 lange diagonale Linien (>= `check_length`) in äquidistantem Abs
             current -= 1
         end
     end
-    return false
+
+    # --- Nicht-periodische Auswertung: Liegen spärliche lange Diagonalen vor (z.B. 2-Torus / SNA)? ---
+    scanned_span = max(1, start_col - max(current, min_col) + 1)
+    mean_diag_gap = if long_lines >= 2
+        Float64(d_buf[long_lines] - d_buf[1]) / Float64(long_lines - 1)
+    elseif long_lines == 1
+        Float64(scanned_span)
+    else
+        0.0
+    end
+
+    # Geometrische Breite einer einzelnen 1D-Box nahe der LOI: Δd_box ≈ N / (2 * B_1D).
+    # Ist der mittlere Abstand der langen Diagonalen > sparse_gap_factor * Δd_box (Standard: > 2 * Δd_box = N / B_1D),
+    # liegen garantiert ganze leere 1D-Boxen zwischen den Diagonalen -> smi_1D schlägt smi_2D deutlich!
+    box_diag_width = Float64(N) / Float64(2 * max(1, B_1D))
+    has_sparse_long_diags = (long_lines >= min_sparse_diags) && (mean_diag_gap > sparse_gap_factor * box_diag_width)
+
+    return false, has_sparse_long_diags, long_lines, mean_diag_gap
 end
 
 
 # ==============================================================================
-# BLOCK 3: PHASE 3 — UNIFORM-SAMPLER (rand_sample_lfb_svec) & KERN-HELFER
-# Die drei Kern-Helfer (is_ridge, sample_vertical_at_seed!, calc_rel_change)
-# werden von rand_sample, smi_1D und smi_2D gleichermaßen genutzt!
+# BLOCK 3: PHASE 3 — KERN-HELFER & UNIFORM-SAMPLER (rand_sample_lfb_svec)
 # ==============================================================================
 
 """
-    is_ridge(x, i, j, d2, N) -> Bool
+    is_ridge(x, i, j, d2, N, artefact_steps=1) -> Bool
 
-Optionaler Seed-Skelettierungsfilter (Pflicht nur bei `apply_artefact_correction = true`).
-Prüft, ob (i, j) lokales Distanzminimum in Spalte j ist (entfernt verdickte tangentiale Schatten-Diagonalen).
+Seed-Skelettierungsfilter gegen tangentiale Bewegung (verdickte diagonale Bänder).
+Prüft, ob (i, j) lokales Distanzminimum in Spalte j über `1..artefact_steps` Schritte nach oben/unten ist.
+- `artefact_steps = 1`: Optimal für glatte deterministische Systeme (0 unnötige Distanzen).
+- `artefact_steps = 2`: Optional für stark hochfrequent verrauschte Realdaten (glättet Mikro-Dellen).
 """
 @inline function is_ridge(
     x::AbstractVector{<:SVector},
     i::Int,
     j::Int,
     d2::T,
-    N::Int
+    N::Int,
+    artefact_steps::Int = 1
 ) where {T<:AbstractFloat}
-    # Asymmetrie (`<` unterhalb, `<=` oberhalb) bricht exakte Gleichstände eindeutig (genau 1 Gewinner).
-    # Short-Circuit `&&`: schlägt der erste Nachbar fehl, wird der zweite gar nicht mehr berechnet!
-    (i - 1 > j) && (sq_dist_svec(x, i - 1, j) < d2) && return false
-    (i + 1 <= N) && (sq_dist_svec(x, i + 1, j) <= d2) && return false
+    # Fast-Path für den Standardfall artefact_steps == 1 (minimale Verzweigung, perfektes Short-Circuiting):
+    if artefact_steps == 1
+        # Asymmetrie (`<` unterhalb, `<=` oberhalb) bricht Gleichstände eindeutig (genau 1 Ridge-Gewinner):
+        (i - 1 > j) && (sq_dist_svec(x, i - 1, j) < d2) && return false
+        (i + 1 <= N) && (sq_dist_svec(x, i + 1, j) <= d2) && return false
+        return true
+    end
+    # Allgemeiner Pfad für artefact_steps >= 2:
+    @inbounds for step in 1:artefact_steps
+        if (i - step > j) && (sq_dist_svec(x, i - step, j) < d2)
+            return false
+        end
+        if (i + step <= N) && (sq_dist_svec(x, i + step, j) <= d2)
+            return false
+        end
+    end
     return true
 end
 
 """
-    sample_vertical_at_seed!(V_local, x, i_start, j_start, ε2, N, min_dist)
+    sample_vert_horiz_at_seed!(target_hist, x, i_start, j_start, ε2, N, min_dist)
 
-Optionales Vertikal-Caching (nur bei `compute_vertical = true`).
-Misst vom selben schwarzen Seed sowohl die vertikale als auch die horizontale Linienlänge im oberen Dreieck.
-Weil horizontale Linien oben exakt das Spiegelbild vertikaler Linien unten sind, ergibt die Summe beider
-die exakte, unverzerrte vertikale Linienverteilung der vollen symmetrischen N×N Matrix!
+Misst vom gefundenen schwarzen Seed (i_start, j_start) im oberen Dreieck (i - j >= min_dist)
+sowohl die vertikale (Spalte j fest) als auch die horizontale (Zeile i fest) Linienlänge und
+addiert jeweils `1 / cnt` in `target_hist`.
+
+Beweis der Unverzerrtheit im symmetrischen Auto-RP:
+Eine horizontale Linie im oberen Dreieck ist exakt das Spiegelbild einer vertikalen Linie im unteren Dreieck.
+Die Summe aus oberer vertikaler + oberer horizontaler Verteilung ergibt daher exakt die vertikale (und
+identische horizontale) Verteilung des gesamten symmetrischen N×N Recurrence Plots!
 """
-@inline function sample_vertical_at_seed!(
-    V_local::Vector{Float64},
+@inline function sample_vert_horiz_at_seed!(
+    target_hist::Vector{Float64},
     x::AbstractVector{<:SVector},
     i_start::Int,
     j_start::Int,
@@ -329,7 +504,7 @@ die exakte, unverzerrte vertikale Linienverteilung der vollen symmetrischen N×N
     N::Int,
     min_dist::Int
 ) where {T<:AbstractFloat}
-    # 1. Vertikale Linie im oberen Dreieck (Spalte j_start fest, Zeile i läuft mit i >= j_start + min_dist)
+    # 1. Vertikale Linie im oberen Dreieck (Spalte j_start fest, Zeile i läuft mit i >= j_start + min_dist):
     cnt_v = 1
     @inbounds for i_up in (i_start + 1):N
         if sq_dist_svec(x, i_up, j_start) <= ε2; cnt_v += 1; else; break; end
@@ -338,9 +513,9 @@ die exakte, unverzerrte vertikale Linienverteilung der vollen symmetrischen N×N
     @inbounds for i_dn in (i_start - 1):-1:i_min
         if sq_dist_svec(x, i_dn, j_start) <= ε2; cnt_v += 1; else; break; end
     end
-    @inbounds V_local[cnt_v] += 1.0 / cnt_v
+    @inbounds target_hist[cnt_v] += 1.0 / cnt_v
 
-    # 2. Horizontale Linie im oberen Dreieck (Zeile i_start fest, Spalte j läuft mit j <= i_start - min_dist)
+    # 2. Horizontale Linie im oberen Dreieck (Zeile i_start fest, Spalte j läuft mit j <= i_start - min_dist):
     cnt_h = 1
     @inbounds for j_lt in (j_start - 1):-1:1
         if sq_dist_svec(x, i_start, j_lt) <= ε2; cnt_h += 1; else; break; end
@@ -349,7 +524,7 @@ die exakte, unverzerrte vertikale Linienverteilung der vollen symmetrischen N×N
     @inbounds for j_rt in (j_start + 1):j_max
         if sq_dist_svec(x, i_start, j_rt) <= ε2; cnt_h += 1; else; break; end
     end
-    @inbounds V_local[cnt_h] += 1.0 / cnt_h
+    @inbounds target_hist[cnt_h] += 1.0 / cnt_h
     return nothing
 end
 
@@ -367,15 +542,40 @@ Allokationsfreier 1-Pass-Konvergenzindikator `(max - min) / mean` über den Konv
         sum_val += val
     end
     avg = sum_val / length(window)
-    # Schutz vor 0/0 = NaN, falls bisher keine Linie der Länge >= 2 gefunden wurde:
+    # Expliziter Schutz vor 0/0 = NaN, falls noch keine Linien mit Länge >= 2 gefunden wurden:
     return avg == 0.0 ? 1.0 : (mx - mn) / avg
 end
 
 """
-    rand_sample_lfb_svec(rng, x, ε2, M, W_theiler, apply_correction, compute_vertical=false)
+    _pack_sampler_return(L_local, VH_local, countAll_scaled, compute_vertical, compute_horizontal)
 
-Uniformer Basis-Sampler via Branchless Triangle-Folding (0% Rejection, 0 Wurzeln, 100% Gleichverteilung).
-Wird direkt genutzt für periodische Systeme sowie als automatischer Fallback für homogene RPs (>75% aktiv).
+Einheitliche, saubere Rückgabe-Packfunktion für alle drei Sampler (rand, 1D, 2D):
+- (false, false) -> (L_local, countAll_scaled)
+- (true,  false) -> (L_local, V_local, countAll_scaled)
+- (false, true)  -> (L_local, H_local, countAll_scaled)
+- (true,  true)  -> (L_local, V_local, copy(V_local), countAll_scaled) [Auto-RP Symmetrie: H_full == V_full]
+"""
+@inline function _pack_sampler_return(
+    L_local::Vector{Float64},
+    VH_local::Vector{Float64},
+    countAll_scaled::Int,
+    compute_vertical::Bool,
+    compute_horizontal::Bool
+)
+    if compute_vertical && compute_horizontal
+        return L_local, VH_local, copy(VH_local), countAll_scaled
+    elseif compute_vertical || compute_horizontal
+        return L_local, VH_local, countAll_scaled
+    else
+        return L_local, countAll_scaled
+    end
+end
+
+"""
+    rand_sample_lfb_svec(rng, x, ε2, M, W_theiler, apply_correction; kwargs...)
+
+Uniformer Basis-Sampler über Branchless Triangle-Folding (0% Rejection, 0 Wurzeln, 100% Gleichverteilung).
+Genutzt für periodische Systeme sowie als automatischer Fallback bei homogenen RPs (> fallback_active_frac).
 """
 function rand_sample_lfb_svec(
     rng::AbstractRNG,
@@ -383,27 +583,32 @@ function rand_sample_lfb_svec(
     ε2::T,
     M::Int,
     W_theiler::Int,
-    apply_correction::Bool,
-    compute_vertical::Bool = false
+    apply_correction::Bool;
+    artefact_steps::Int = 1,
+    compute_vertical::Bool = false,
+    compute_horizontal::Bool = false,
+    K_conv::Int = 50,
+    W_conv::Int = 5,
+    tol::Float64 = 1e-3,
+    min_samples::Int = 500,
+    max_search_factor::Int = 200
 ) where {T<:AbstractFloat}
     N = length(x)
     L_local = zeros(Float64, N)
-    # V_local wird nur bei compute_vertical=true allokiert (sonst leerer 0-Byte-Vektor):
-    V_local = compute_vertical ? zeros(Float64, N) : Float64[]
+    need_vh = compute_vertical || compute_horizontal
+    # Nur 1 gemeinsames Histogramm VH_local allokieren (0 Speicher bei need_vh == false):
+    VH_local = need_vh ? zeros(Float64, N) : Float64[]
 
-    # Minimaler Diagonal-Abstand d = i - j (ohne oberes clamp, damit W_theiler >= N-1 sauber abgefangen wird):
     min_dist = apply_correction ? max(1, W_theiler + 1) : 1
     L_tri = N - min_dist
     if L_tri < 1
-        return compute_vertical ? (L_local, V_local, 0) : (L_local, 0)
+        return _pack_sampler_return(L_local, VH_local, 0, compute_vertical, compute_horizontal)
     end
 
     total_effective_pairs = (L_tri * (L_tri + 1)) >> 1
-    max_searches = max(M * 200, total_effective_pairs << 1) # Notausstieg bei nahezu leerem RP
+    max_searches = max(M * max_search_factor, total_effective_pairs << 1)
 
-    # Allokationsfreie Konvergenz-Steuerung über feste Ringpuffer der Länge W_conv = 5:
-    K = 50; W_conv = 5; tol = 1e-3; min_samples = 500
-    next_conv_check = min_samples # Ersetzt teure Modulo-Division `count % K` durch 1-Zyklus-Vergleich!
+    next_conv_check = min_samples # Ersetzt Modulo-Division `count % K_conv` durch 1-Zyklus-Vergleich
     det_ring = zeros(Float64, W_conv)
     l_ring   = zeros(Float64, W_conv)
     ring_idx = 1; history_count = 0
@@ -415,29 +620,27 @@ function rand_sample_lfb_svec(
         countAll += 1
 
         # 1. Branchless Triangle-Folding auf dem Rechteck L_tri × (L_tri + 1):
-        # Zwei deckungsgleiche Dreiecke bilden exakt dieses Rechteck -> 0% Ausschuss, 0 Wurzeln!
+        # Exakt 2 deckungsgleiche Dreiecke ohne Rest -> 0% Ausschuss, 0 Wurzeln, 100% Gleichverteilung!
         a = rand(rng, 1:L_tri)
         b = rand(rng, 1:(L_tri + 1))
         is_upper = a < b
-        # `ifelse` kompiliert zu `cmov` (1 Taktzyklus) statt Branch-Misprediction beim 50/50-Münzwurf:
         j_start = ifelse(is_upper, a, L_tri + 1 - a)
         i_start = ifelse(is_upper, b - 1 + min_dist, L_tri + 1 - b + min_dist)
 
         d2 = sq_dist_svec(x, i_start, j_start)
-        if d2 > ε2; continue; end # Weißer Pixel -> nächster Versuch
+        if d2 > ε2; continue; end # Weißer Punkt -> nächster Versuch
 
-        # 2. Vertikale Strukturen IMMER auf dem rohen RP (VOR is_ridge!) messen
-        if compute_vertical
-            sample_vertical_at_seed!(V_local, x, i_start, j_start, ε2, N, min_dist)
+        # 2. Vertikale/horizontale Strukturen IMMER auf rohem RP (VOR is_ridge!) messen
+        if need_vh
+            sample_vert_horiz_at_seed!(VH_local, x, i_start, j_start, ε2, N, min_dist)
         end
 
-        # 3. Optionaler Seed-Ridge-Filter gegen dicke diagonale Bänder
-        if apply_correction && !is_ridge(x, i_start, j_start, d2, N)
+        # 3. Optionaler Seed-Ridge-Filter ausschließlich für diagonale Linien
+        if apply_correction && !is_ridge(x, i_start, j_start, d2, N, artefact_steps)
             continue
         end
 
-        # 4. Bidirektionales Line-Following (vorwärts bis N, rückwärts bis 1):
-        # Da i_start > j_start gilt, erreicht i_start den Rand N garantiert zuerst -> kein min() nötig!
+        # 4. Bidirektionales Line-Following (i_start > j_start => i_start erreicht Rand N immer zuerst!)
         cnt = 1
         @inbounds for k_offset in 1:(N - i_start)
             if sq_dist_svec(x, i_start + k_offset, j_start + k_offset) <= ε2; cnt += 1; else; break; end
@@ -446,7 +649,7 @@ function rand_sample_lfb_svec(
             if sq_dist_svec(x, i_start - k_offset, j_start - k_offset) <= ε2; cnt += 1; else; break; end
         end
 
-        # 5. Unverzerrte 1/cnt-Gewichtung (algebraisch gekürzt: cnt * (1/cnt) = 1.0 spart Multiplikationen!)
+        # 5. Unverzerrte 1/cnt-Gewichtung (cnt * (1/cnt) = 1.0 spart Multiplikation in sum_n2_L)
         weight = 1.0 / cnt
         @inbounds L_local[cnt] += weight
         count += 1
@@ -455,11 +658,11 @@ function rand_sample_lfb_svec(
         sum_n2_L += ifelse(is_long, 1.0, 0.0)
         sum_L2   += ifelse(is_long, weight, 0.0)
 
-        # 6. Konvergenzprüfung alle K Linien ab min_samples:
+        # 6. Konvergenzprüfung alle K_conv Linien ab min_samples
         if count == next_conv_check
-            next_conv_check += K
+            next_conv_check += K_conv
             @inbounds det_ring[ring_idx] = sum_n2_L / count
-            @inbounds l_ring[ring_idx]   = sum_L2 > 0.0 ? (sum_n2_L / sum_L2) : 0.0 # Verhindert 0/0 = NaN!
+            @inbounds l_ring[ring_idx]   = sum_L2 > 0.0 ? (sum_n2_L / sum_L2) : 0.0
             ring_idx = ifelse(ring_idx == W_conv, 1, ring_idx + 1)
             history_count += 1
 
@@ -469,66 +672,58 @@ function rand_sample_lfb_svec(
         end
     end
 
-    return compute_vertical ? (L_local, V_local, countAll) : (L_local, countAll)
+    return _pack_sampler_return(L_local, VH_local, countAll, compute_vertical, compute_horizontal)
 end
 
+
 # ==============================================================================
-# BLOCK 4: PHASE 4 — 4-ZONEN-RR- & χ²-DRIFT-PRÜFUNG (0 zusätzliche sq_dist!)
-# Läuft in hybrid_auto NUR noch für nicht-periodische Systeme.
+# BLOCK 4: PHASE 4 — 0-KOSTEN 4-ZONEN-RR- & χ²-DRIFT-ROUTER
 # ==============================================================================
 
 """
-    classify_rp_drift(n0, h0, n1, h1, n2, h2, n3, h3) -> Bool
+    classify_rp_drift(n0, h0, n1, h1, n2, h2, n3, h3;
+                      far_near_ratio_thresh=0.35, chi2_far_near_crit=6.635, chi2_near_crit=5.991) -> Bool
 
-Entscheidet rein statistisch auf den 4 Zonen-Zählern (Versuche `n`, Treffer `h`), ob ein
-reiner, zeitlich stationärer Drift vorliegt:
-- Zone 0 (`Far`)       : d_shift >= 0.30 * L_tri  (49% der Fläche, fern der LOI)
-- Zone 1 (`Near-Early`): d_shift <  0.30 * L_tri, 1. Drittel jeder Diagonale (17%)
-- Zone 2 (`Near-Mid`)  : d_shift <  0.30 * L_tri, 2. Drittel jeder Diagonale (17%)
-- Zone 3 (`Near-Late`) : d_shift <  0.30 * L_tri, 3. Drittel jeder Diagonale (17%)
-
-Rückgabe:
-- `true`  => Statistisch gesicherter reiner Drift -> `smi_1D_lfb_svec`
-- `false` => Regimewechsel, Bursts, A-B-A, weiße Bänder oder homogenes RP -> `smi_2D_lfb_svec`
+Entscheidet anhand der 4 Zonen-Zähler (Zone 0: Far; Zonen 1–3: drei diagonal-proportionale Nahdrittel),
+ob ein statistisch gesicherter, zeitlich stationärer reiner Drift vorliegt.
 """
 @inline function classify_rp_drift(
     n0::Int, h0::Int,
     n1::Int, h1::Int,
     n2::Int, h2::Int,
-    n3::Int, h3::Int
+    n3::Int, h3::Int;
+    far_near_ratio_thresh::Float64 = 0.35,
+    chi2_far_near_crit::Float64 = 6.635,
+    chi2_near_crit::Float64 = 5.991
 )::Bool
     n_near = n1 + n2 + n3
     h_near = h1 + h2 + h3
     n_tot  = n0 + n_near
     h_tot  = h0 + h_near
 
-    # Sicherheits-Guard gegen Division durch 0 (leeres RP, komplett schwarzes RP oder winziges N):
     if h_tot == 0 || h_tot == n_tot || n0 == 0 || n1 == 0 || n2 == 0 || n3 == 0
         return false
     end
 
-    p_far  = h0 / n0         # Empirische Rekurrenzrate fern der LOI
-    p_near = h_near / n_near # Empirische Rekurrenzrate im Nahband (d < 30% L_tri)
+    p_far  = h0 / n0
+    p_near = h_near / n_near
 
-    # 1. Effektstärke-Prüfung:
-    # 1D-Diagonalstreifen lohnen sich nur, wenn der Fernbereich wirklich stark ausgedünnt ist (< 35% des Nahbands).
-    if p_far >= 0.35 * p_near
+    # 1. Praktische Effektstärke: Fernbereich muss deutlich leerer sein als das Nahband
+    if p_far >= far_near_ratio_thresh * p_near
         return false
     end
 
-    # 2. Signifikanztest Far < Near (2×2 Pearson-χ²-Test, df = 1, α = 0.01 -> kritischer Wert 6.635):
-    # Algebraisch gekürzte, numerisch exakte z²-Form (verhindert Falsch-Drift bei dünnem homogenem Chaos):
+    # 2. Statistische Signifikanz Far < Near (2×2 Pearson-χ², df=1, z²-Form):
     p_tot = h_tot / n_tot
     chi2_far_near = (Float64(n0) * Float64(n_near) * (p_far - p_near)^2) /
                     (Float64(n_tot) * p_tot * (1.0 - p_tot))
-    if chi2_far_near < 6.635
+    if chi2_far_near < chi2_far_near_crit
         return false
     end
 
-    # 3. Stationaritätstest entlang der LOI (2×3 Pearson-χ²-Test, df = 2, α = 0.05 -> -2*ln(0.05) ≈ 5.991):
-    # Dank diagonal-proportionaler Drittelung gilt für JEDES reine Drift-Profil p(i,j) = f(i-j) exakt p1 == p2 == p3!
-    # Bei Regimewechseln (z.B. 0..30%) oder zwei getrennten Regimen (0..25% & 75..100%) wird chi2_near >> 5.991 -> smi_2D!
-    # Sonderfall h_near == n_near (100% schwarzes Nahband): alle drei Zonen haben p=1.0 -> perfekt stationär (kein Test nötig).
+    # 3. Zeitliche Stationarität entlang der LOI (2×3 Pearson-χ², df=2):
+    # Durch diagonal-proportionale Drittelung gilt für JEDES reine Drift-Profil exakt p1 == p2 == p3!
+    # Regimewechsel oder zwei getrennte Regime verletzen dies massiv (chi2_near >> crit) -> smi_2D!
     if h_near > 0 && h_near < n_near
         inv_var_unit = 1.0 / (p_near * (1.0 - p_near))
         chi2_near = (
@@ -536,19 +731,19 @@ Rückgabe:
             (h2 - n2 * p_near)^2 / n2 +
             (h3 - n3 * p_near)^2 / n3
         ) * inv_var_unit
-        if chi2_near >= 5.991
-            return false # Zeitlich inhomogen entlang der LOI -> 2D-Kacheln!
+        if chi2_near >= chi2_near_crit
+            return false
         end
     end
 
-    return true # Statistisch gesicherter, zeitlich stationärer Drift -> 1D-Diagonalstreifen!
+    return true
 end
 
 """
-    estimate_RR_and_drift_svec(rng, x, ε2, W_theiler=0, apply_theiler=false, filter_ridge=false)
+    estimate_RR_and_drift_svec(rng, x, ε2, W_theiler=0, apply_theiler=false, filter_ridge=false; kwargs...)
 
-0-Kosten-Sonde: Schätzt in einem einzigen Pass (<= 2000 Proben, 0 Heap-Allokationen) sowohl
-die effektive Rekurrenzrate `estimated_RR` als auch die boolesche Routing-Entscheidung `is_pure_drift`.
+0-Kosten-Sonde: Schätzt in einem einzigen Pass (<= `rr_samples`, 0 Allokationen) sowohl
+die effektive Rekurrenzrate `estimated_RR` als auch die boolesche Drift-Entscheidung `is_pure_drift`.
 """
 @inline function estimate_RR_and_drift_svec(
     rng::AbstractRNG,
@@ -556,7 +751,13 @@ die effektive Rekurrenzrate `estimated_RR` als auch die boolesche Routing-Entsch
     ε2::T,
     W_theiler::Int = 0,
     apply_theiler::Bool = false,
-    filter_ridge::Bool = false
+    filter_ridge::Bool = false;
+    artefact_steps::Int = 1,
+    rr_samples::Int = 2000,
+    far_zone_frac::Float64 = 0.30,
+    far_near_ratio_thresh::Float64 = 0.35,
+    chi2_far_near_crit::Float64 = 6.635,
+    chi2_near_crit::Float64 = 5.991
 ) where {T<:AbstractFloat}
     N = length(x)
     min_dist = apply_theiler ? max(1, W_theiler + 1) : 1
@@ -566,17 +767,17 @@ die effektive Rekurrenzrate `estimated_RR` als auch die boolesche Routing-Entsch
     end
 
     total_effective_pairs = (L_tri * (L_tri + 1)) >> 1
-    samples = min(2000, max(1, round(Int, 0.1 * total_effective_pairs)))
+    samples = min(rr_samples, max(1, round(Int, 0.1 * total_effective_pairs)))
 
-    # Ganzzahlige Grenze zwischen Nahband (51% Fläche) und Fernbereich (49% Fläche):
-    d_thresh = round(Int, 0.30 * L_tri)
+    # Ganzzahlige Schwelle zwischen Nahband und Fernbereich:
+    d_thresh = round(Int, far_zone_frac * L_tri)
 
-    # 8 reine CPU-Skalarregister (0 Arrays, 0 RAM-Schreibzugriffe in der Schleife!):
+    # 8 reine Skalarregister (0 Heap-Allokationen, 0 Array-Indizierung):
     n0 = 0; n1 = 0; n2 = 0; n3 = 0
     h0 = 0; h1 = 0; h2 = 0; h3 = 0
 
     @inbounds for _ in 1:samples
-        # 1. Branchless Triangle-Folding direkt in verschobenen Koordinaten 1 <= v <= u <= L_tri:
+        # 1. Branchless Triangle-Folding in verschobenen Koordinaten 1 <= v <= u <= L_tri:
         a = rand(rng, 1:L_tri)
         b = rand(rng, 1:(L_tri + 1))
         is_upper = a < b
@@ -588,21 +789,20 @@ die effektive Rekurrenzrate `estimated_RR` als auch die boolesche Routing-Entsch
 
         # 2. Einzige Distanzberechnung pro Probe:
         d2 = sq_dist_svec(x, i_start, j_start)
-        is_hit = (d2 <= ε2) && (!filter_ridge || is_ridge(x, i_start, j_start, d2, N))
-        hit_int = Int(is_hit) # Branchless: true -> 1, false -> 0
+        is_hit = (d2 <= ε2) && (!filter_ridge || is_ridge(x, i_start, j_start, d2, N, artefact_steps))
+        hit_int = Int(is_hit)
 
-        # 3. 0-Kosten-Zonen-Zuordnung (reine Ganzzahl-Arithmetik, 0 Divisionen, 0 Floats):
-        d_shift = u - v # Verschobener Diagonal-Abstand ∈ [0, L_tri - 1]
+        # 3. 0-Kosten-Zonen-Zuordnung (reine Ganzzahl-Arithmetik, 0 Divisionen):
+        d_shift = u - v
         if d_shift >= d_thresh
             n0 += 1; h0 += hit_int
         else
             # Diagonal-proportionale Drittelung auf Diagonale d_shift (Länge len_d = L_tri - d_shift):
-            # v läuft auf dieser Diagonale von 1..len_d => 3*(v - 1) teilt exakt an len_d und 2*len_d!
             len_d = L_tri - d_shift
             pos3  = 3 * (v - 1)
             if pos3 < len_d
                 n1 += 1; h1 += hit_int
-            elseif pos3 < (len_d << 1) # `<< 1` entspricht `* 2`
+            elseif pos3 < (len_d << 1)
                 n2 += 1; h2 += hit_int
             else
                 n3 += 1; h3 += hit_int
@@ -611,7 +811,12 @@ die effektive Rekurrenzrate `estimated_RR` als auch die boolesche Routing-Entsch
     end
 
     estimated_RR  = (h0 + h1 + h2 + h3) / samples
-    is_pure_drift = classify_rp_drift(n0, h0, n1, h1, n2, h2, n3, h3)
+    is_pure_drift = classify_rp_drift(
+        n0, h0, n1, h1, n2, h2, n3, h3;
+        far_near_ratio_thresh=far_near_ratio_thresh,
+        chi2_far_near_crit=chi2_far_near_crit,
+        chi2_near_crit=chi2_near_crit
+    )
 
     return estimated_RR, is_pure_drift
 end
@@ -619,15 +824,14 @@ end
 
 # ==============================================================================
 # BLOCK 5: PHASE 5 — 1D-DIAGONAL-SMI (activate_boxes_1D + smi_1D_lfb_svec)
-# Optimal für reinen, zeitlich stationären Drift (besonders schmale Drift-Bänder!)
 # ==============================================================================
 
 """
     activate_boxes_1D(rng, x, ε2, target_boxes, total_pairs, estimated_tries_per_box,
-                      W_theiler, apply_correction, filter_ridge_on_activate)
+                      W_theiler, apply_correction, filter_ridge_on_activate; artefact_steps=1)
 
-Teilt das gültige obere Dreieck (nach Theiler-Offset) Diagonale für Diagonale in `num_boxes`
-gleich große 1D-Streifen (Standard: 64) und markiert alle Streifen mit mindestens einem Treffer als aktiv.
+Teilt das gültige obere Dreieck Diagonale für Diagonale in `num_boxes` gleich große 1D-Streifen
+und markiert alle Streifen mit mindestens einem Treffer in `estimated_tries_per_box` Versuchen als aktiv.
 """
 function activate_boxes_1D(
     rng::AbstractRNG,
@@ -638,15 +842,15 @@ function activate_boxes_1D(
     estimated_tries_per_box::Int,
     W_theiler::Int,
     apply_correction::Bool,
-    filter_ridge_on_activate::Bool
+    filter_ridge_on_activate::Bool;
+    artefact_steps::Int = 1
 ) where {T<:AbstractFloat}
     N = length(x)
 
-    # Anzahl der Pixel in den ersten W_theiler Nebendiagonalen (werden als 1D-Offset direkt übersprungen):
     offset = 0
     if apply_correction
         if W_theiler >= N - 1
-            return Int[], 0, total_pairs, 1, 0 # Gesamtes RP liegt im Theiler-Fenster
+            return Int[], 0, total_pairs, 1, 0
         end
         W_eff = max(0, W_theiler)
         offset = (W_eff * N) - ((W_eff * (W_eff + 1)) >> 1)
@@ -663,9 +867,6 @@ function activate_boxes_1D(
     active_boxs = Vector{Int}(undef, num_boxes)
     active_box_count = 0
 
-    # Konstanten für die inverse Gauß-Abbildung (1D-Index idx -> Diagonale d):
-    # P(d) = d*N - d*(d+1)/2 >= idx  <=>  d^2 - (2N-1)*d + 2*idx <= 0
-    # Hinweis: In IEEE-754 Float64 exakt für alle N <= 4.7 * 10^7 (da (2N-1)^2 < 2^53).
     N2_1_int = 2 * N - 1
     N2_1_sq  = Float64(N2_1_int)^2
 
@@ -676,8 +877,7 @@ function activate_boxes_1D(
         for _ in 1:estimated_tries_per_box
             idx = rand(rng, l_b:u_b)
 
-            # Paritäts-exakte Berechnung von d ohne ceil():
-            # Weil 2N - 1 immer ungerade ist, liefert (N2_1_int - trunc(sqrt(val)) + 1) >> 1 immer das exakte d!
+            # Paritäts-exakte inverse Gauß-Formel (idx -> Diagonale d, Spalte j_start, Zeile i_start):
             val = N2_1_sq - 8.0 * Float64(idx)
             S_int = trunc(Int, sqrt(val))
             d = (N2_1_int - S_int + 1) >> 1
@@ -686,13 +886,13 @@ function activate_boxes_1D(
             i_start = j_start + d
 
             d2 = sq_dist_svec(x, i_start, j_start)
-            if d2 > ε2 || (filter_ridge_on_activate && !is_ridge(x, i_start, j_start, d2, N))
+            if d2 > ε2 || (filter_ridge_on_activate && !is_ridge(x, i_start, j_start, d2, N, artefact_steps))
                 continue
             end
 
             active_box_count += 1
             active_boxs[active_box_count] = current_box
-            break # Streifen enthält Rekurrenzpunkte -> aktivieren und weiter zum nächsten Streifen
+            break
         end
     end
 
@@ -700,60 +900,78 @@ function activate_boxes_1D(
 end
 
 """
-    smi_1D_lfb_svec(rng, x, ε2, M, estimated_RR, s, W_theiler, apply_correction, compute_vertical=false)
+    smi_1D_lfb_svec(rng, x, ε2, M, estimated_RR, s, W_theiler, apply_correction; kwargs...)
 
-1D-Diagonal-SMI Hauptsampler mit skaleninvarianten B = 64 Streifen (konstant ~3.9% Overhead),
-K_max = 500 (kein RR-Bias bei dünnem RR = 0.005!) und adaptivem >75%-Fallback auf Triangle-Folding.
+1D-Diagonal-SMI Hauptsampler (optimal für reinen Drift und spärliche lange Diagonalen / 2-Torus).
 """
 function smi_1D_lfb_svec(
     rng::AbstractRNG,
     x::AbstractVector{<:SVector},
     ε2::T,
     M::Int,
-    estimated_RR::Float64,        # Immer Float64 (Wahrscheinlichkeit), unabhängig von T
+    estimated_RR::Float64,
     s::Union{Float64, Nothing},
     W_theiler::Int,
-    apply_correction::Bool,
-    compute_vertical::Bool = false
+    apply_correction::Bool;
+    artefact_steps::Int = 1,
+    compute_vertical::Bool = false,
+    compute_horizontal::Bool = false,
+    B_1D::Int = 64,
+    K_min_probes::Int = 8,
+    K_max_probes::Int = 500,
+    probe_confidence_factor::Float64 = 2.5,
+    fallback_active_frac::Float64 = 0.75,
+    K_conv::Int = 50,
+    W_conv::Int = 5,
+    tol::Float64 = 1e-3,
+    min_samples::Int = 500,
+    max_search_factor::Int = 200,
+    route_out::Union{Base.RefValue{Symbol}, Nothing} = nothing
 ) where {T<:AbstractFloat}
     N = length(x)
     L_local = zeros(Float64, N)
-    V_local = compute_vertical ? zeros(Float64, N) : Float64[]
+    need_vh = compute_vertical || compute_horizontal
+    VH_local = need_vh ? zeros(Float64, N) : Float64[]
 
     min_dist = apply_correction ? max(1, W_theiler + 1) : 1
     total_pairs = (N * (N - 1)) >> 1
     if total_pairs < 1 || (N - min_dist) < 1
-        return compute_vertical ? (L_local, V_local, 0) : (L_local, 0)
+        return _pack_sampler_return(L_local, VH_local, 0, compute_vertical, compute_horizontal)
     end
-    max_searches = max(M * 200, total_pairs << 1)
+    max_searches = max(M * max_search_factor, total_pairs << 1)
 
-    # First-Principles-Dimensionierung:
-    # - B = 64 Streifen (entkoppelt von M und RR -> konstanter ~3.9% Overhead und ~5.1x Speedup auf schmalem Drift!)
-    # - K aus der Geometrischen Verteilung für 91.8% Konfidenz: K = ceil(-2.5 / log1p(-rr)), gedeckelt erst bei 500
-    #   (verhindert Unter-Aktivierung und RR-Bias bei sehr dünnen RPs mit RR = 0.005!)
+    # Skaleninvariante Box- & Probenzahl aus der Geometrischen Verteilung:
+    # P(mind. 1 Treffer in K Proben) = 1 - (1 - rr)^K >= 1 - exp(-probe_confidence_factor) ≈ 91.8%
     rr_clamped = clamp(estimated_RR, 0.005, 0.90)
-    target_boxes = (s !== nothing) ? Float64(M) * s : 64.0
-    estimated_tries_per_box = clamp(ceil(Int, -2.5 / log1p(-rr_clamped)), 8, 500)
+    target_boxes = (s !== nothing) ? Float64(M) * s : Float64(B_1D)
+    estimated_tries_per_box = clamp(ceil(Int, -probe_confidence_factor / log1p(-rr_clamped)), K_min_probes, K_max_probes)
 
-    # Bei aktivem Vertikal-Caching darf die Box-Aktivierung nicht über is_ridge filtern:
-    filter_ridge_on_activate = apply_correction && !compute_vertical
+    filter_ridge_on_activate = apply_correction && !need_vh
 
     # 1. Externe Box-Aktivierung
     active_boxs, active_box_count, offset, box_length_dyn, num_boxes = activate_boxes_1D(
         rng, x, ε2, target_boxes, total_pairs, estimated_tries_per_box,
-        W_theiler, apply_correction, filter_ridge_on_activate
+        W_theiler, apply_correction, filter_ridge_on_activate;
+        artefact_steps=artefact_steps
     )
     if active_box_count == 0
-        return compute_vertical ? (L_local, V_local, 0) : (L_local, 0)
+        return _pack_sampler_return(L_local, VH_local, 0, compute_vertical, compute_horizontal)
     end
 
-    # Adaptiver Sicherheits-Fallback:
-    # Sind >75% der Boxen aktiv (RP doch weitgehend homogen), ist wurzelfreies Triangle-Folding schneller!
-    if s === nothing && active_box_count > 0.75 * num_boxes
-        return rand_sample_lfb_svec(rng, x, ε2, M, W_theiler, apply_correction, compute_vertical)
+    # Adaptiver Fallback bei homogenem RP (> fallback_active_frac Boxen aktiv -> 0 Wurzeln!):
+    if s === nothing && active_box_count > fallback_active_frac * num_boxes
+        if route_out !== nothing; route_out[] = :fallback_rand; end
+        return rand_sample_lfb_svec(
+            rng, x, ε2, M, W_theiler, apply_correction;
+            artefact_steps=artefact_steps,
+            compute_vertical=compute_vertical,
+            compute_horizontal=compute_horizontal,
+            K_conv=K_conv, W_conv=W_conv, tol=tol, min_samples=min_samples,
+            max_search_factor=max_search_factor
+        )
     end
 
-    K = 50; W_conv = 5; tol = 1e-3; min_samples = 500; next_conv_check = min_samples
+    next_conv_check = min_samples
     det_ring = zeros(Float64, W_conv); l_ring = zeros(Float64, W_conv)
     ring_idx = 1; history_count = 0; sum_n2_L = 0.0; sum_L2 = 0.0; count = 0; countAll = 0
 
@@ -763,11 +981,9 @@ function smi_1D_lfb_svec(
     while count < M
         if countAll > max_searches; break; end
 
-        # Zufällige aktive Box wählen (alle Boxen sind gleich groß -> 0% Flächenbias!)
         @inbounds current_box = active_boxs[rand(rng, 1:active_box_count)]
         countAll += 1
 
-        # On-the-fly Grenzen in CPU-Registern berechnen (0 Array-Lookups):
         l_b = offset + (current_box - 1) * box_length_dyn + 1
         u_b = current_box == num_boxes ? total_pairs : offset + current_box * box_length_dyn
         idx = rand(rng, l_b:u_b)
@@ -782,13 +998,10 @@ function smi_1D_lfb_svec(
         d2 = sq_dist_svec(x, i_start, j_start)
         if d2 > ε2; continue; end
 
-        # Vertikale/horizontale Strukturen IMMER auf rohem RP (VOR is_ridge!) messen
-        if compute_vertical
-            sample_vertical_at_seed!(V_local, x, i_start, j_start, ε2, N, min_dist)
+        if need_vh
+            sample_vert_horiz_at_seed!(VH_local, x, i_start, j_start, ε2, N, min_dist)
         end
-
-        # Diagonale Strukturen (optional mit Seed-Ridge-Filter)
-        if apply_correction && !is_ridge(x, i_start, j_start, d2, N)
+        if apply_correction && !is_ridge(x, i_start, j_start, d2, N, artefact_steps)
             continue
         end
 
@@ -809,7 +1022,7 @@ function smi_1D_lfb_svec(
         sum_L2   += ifelse(is_long, weight, 0.0)
 
         if count == next_conv_check
-            next_conv_check += K
+            next_conv_check += K_conv
             @inbounds det_ring[ring_idx] = sum_n2_L / count
             @inbounds l_ring[ring_idx]   = sum_L2 > 0.0 ? (sum_n2_L / sum_L2) : 0.0
             ring_idx = ifelse(ring_idx == W_conv, 1, ring_idx + 1)
@@ -821,28 +1034,21 @@ function smi_1D_lfb_svec(
         end
     end
 
-    # Exakte Hochskalierung von countAll für die globale RR-Schätzung (Int128 verhindert Überlauf):
     countAll_correct_scaled = Int(div(Int128(countAll) * num_boxes, active_box_count))
-    return compute_vertical ? (L_local, V_local, countAll_correct_scaled) : (L_local, countAll_correct_scaled)
+    return _pack_sampler_return(L_local, VH_local, countAll_correct_scaled, compute_vertical, compute_horizontal)
 end
 
 
 # ==============================================================================
 # BLOCK 6: PHASE 6 — 2D-KACHEL-SMI (activate_tiles_2D + smi_2D_lfb_svec)
-# Komplett wurzelfrei (0 sqrt()!), exakt flächengewichtet (cum_area),
-# optimal für Regimewechsel, Intermittenz/Geysir-Bursts, A-B-A, weiße Bänder
-# + automatischer >75%-Fallback auf rand_sample_lfb_svec für homogenes Chaos/Rauschen!
 # ==============================================================================
 
 """
-    activate_tiles_2D(rng, x, ε2, G, estimated_tries_per_tile, min_dist, filter_ridge_on_activate)
+    activate_tiles_2D(rng, x, ε2, G, estimated_tries_per_tile, min_dist,
+                      filter_ridge_on_activate; artefact_steps=1)
 
-Zerlegt das verschobene gültige Dreieck `1 <= v <= u <= L_tri` in ein `G × G`-Schachbrett
-(max. `G*(G+1)/2` Kacheln; für `G=12` -> 78 Kacheln) aus nur zwei reinen Grundformen:
-- Diagonal-Kacheln (`gr == gc`): reine Dreiecke (Branchless Folding)
-- Innen-Kacheln    (`gr >  gc`): reine Rechtecke (2 Integer-RNGs, 0 Arithmetik)
-
-Gibt die aktiven Kachelgrenzen samt kumuliertem Flächen-Maßband `cum_area` zurück.
+Zerlegt das verschobene Dreieck `1 <= v <= u <= L_tri` in ein `G × G`-Schachbrett aus
+reinen Dreiecken (Diagonale) und reinen Rechtecken (Innenbereich) — 0 Wurzeln, 0 Trapeze!
 """
 function activate_tiles_2D(
     rng::AbstractRNG,
@@ -851,7 +1057,8 @@ function activate_tiles_2D(
     G::Int,
     estimated_tries_per_tile::Int,
     min_dist::Int,
-    filter_ridge_on_activate::Bool
+    filter_ridge_on_activate::Bool;
+    artefact_steps::Int = 1
 ) where {T<:AbstractFloat}
     N = length(x)
     L_tri = N - min_dist
@@ -859,19 +1066,16 @@ function activate_tiles_2D(
         return Int[], Int[], Int[], Int[], Int[], 0, 0
     end
 
-    # KOORDINATEN-SHIFT: u = i - min_dist, v = j  ==>  gültiger Bereich ist exakt 1 <= v <= u <= L_tri!
-    # Dadurch liegen Theiler-Grenzen immer exakt auf der Kachel-Diagonale u == v (0 abgeschnittene Trapeze).
-    G_eff = min(G, L_tri)
+    G_eff = clamp(G, 1, L_tri)
     max_tiles = (G_eff * (G_eff + 1)) >> 1
 
-    # Gitter-Trennlinien ganzzahlig ohne Lücken/Überlappungen auf [1..L_tri] berechnen:
+    # Gitter-Trennlinien ganzzahlig ohne Lücken/Überlappung auf 1..L_tri:
     edges = Vector{Int}(undef, G_eff + 1)
     @inbounds for k in 0:G_eff
         edges[k + 1] = (k * L_tri) ÷ G_eff
     end
 
-    # Flache Struct-of-Arrays (für G=12 nur 78*8 = 624 Bytes je Array -> komplett im L1-Cache!):
-    cum_area = Vector{Int}(undef, max_tiles) # Kumuliertes Flächen-Maßband für exakt flächengewichtete Ziehung
+    cum_area = Vector{Int}(undef, max_tiles) # Kumulierte Pixelfläche ("Maßband") für 0% Flächenbias
     u_lo_arr = Vector{Int}(undef, max_tiles)
     u_hi_arr = Vector{Int}(undef, max_tiles)
     v_lo_arr = Vector{Int}(undef, max_tiles)
@@ -883,33 +1087,33 @@ function activate_tiles_2D(
     @inbounds for gr in 1:G_eff
         u_lo = edges[gr] + 1
         u_hi = edges[gr + 1]
-        sr = u_hi - u_lo + 1 # Zeilenhöhe dieser Kachelreihe
+        sr = u_hi - u_lo + 1
 
-        for gc in 1:gr # Nur oberes Dreieck: Spaltenblock gc <= Zeilenblock gr
+        for gc in 1:gr
             v_lo = edges[gc] + 1
             v_hi = edges[gc + 1]
-            sc = v_hi - v_lo + 1 # Spaltenbreite dieser Kachel
-            is_diag = (gr == gc) # `true` => Dreieck (u >= v); `false` => reines Rechteck
+            sc = v_hi - v_lo + 1
+            is_diag = (gr == gc)
 
             found = false
             for _ in 1:estimated_tries_per_tile
                 if is_diag
-                    # Dreiecks-Kachel: lokales Branchless Triangle-Folding auf sr × (sr + 1)
+                    # Dreiecks-Kachel: lokales Branchless Triangle-Folding (0 Wurzeln)
                     a = rand(rng, 1:sr)
                     b = rand(rng, 1:(sr + 1))
                     is_upper = a < b
                     dv = ifelse(is_upper, a - 1, sr - a)
                     du = ifelse(is_upper, b - 2, sr - b)
                     j_start = v_lo + dv
-                    i_start = u_lo + du + min_dist # Rückshift ins echte RP
+                    i_start = u_lo + du + min_dist
                 else
-                    # Rechteck-Kachel: direkte 2D-Koordinaten, 0 Wurzeln, 0 Bedingungen
+                    # Rechteck-Kachel: 2 direkte Integer-RNGs, 0 Wurzeln
                     j_start = rand(rng, v_lo:v_hi)
                     i_start = rand(rng, u_lo:u_hi) + min_dist
                 end
 
                 d2 = sq_dist_svec(x, i_start, j_start)
-                if d2 > ε2 || (filter_ridge_on_activate && !is_ridge(x, i_start, j_start, d2, N))
+                if d2 > ε2 || (filter_ridge_on_activate && !is_ridge(x, i_start, j_start, d2, N, artefact_steps))
                     continue
                 end
                 found = true
@@ -917,7 +1121,6 @@ function activate_tiles_2D(
             end
 
             if found
-                # Exakte Pixelanzahl dieser Kachel (Dreieck = sr*(sr+1)/2, Rechteck = sr*sc):
                 area = is_diag ? ((sr * (sr + 1)) >> 1) : (sr * sc)
                 running_area += area
                 active_count += 1
@@ -930,15 +1133,15 @@ function activate_tiles_2D(
         end
     end
 
-    # `cum_area` auf exakte Länge `active_count` kürzen, damit `searchsortedfirst` nur aktive Einträge durchsucht:
     resize!(cum_area, active_count)
     return cum_area, u_lo_arr, u_hi_arr, v_lo_arr, v_hi_arr, active_count, running_area
 end
 
 """
-    smi_2D_lfb_svec(rng, x, ε2, M, estimated_RR, G, W_theiler, apply_correction, compute_vertical=false)
+    smi_2D_lfb_svec(rng, x, ε2, M, estimated_RR, G, W_theiler, apply_correction; kwargs...)
 
-2D-Kachel-SMI Hauptsampler (0 Wurzeln, 0% Flächenbias, K_max=500, >75%-Fallback auf Triangle-Folding).
+2D-Kachel-SMI Hauptsampler (0 Wurzeln, 0% Flächenbias über Maßband-Ziehung + lokales Sampling,
+und automatischer Fallback auf `rand_sample_lfb_svec` bei > `fallback_active_frac` aktiver Fläche).
 """
 function smi_2D_lfb_svec(
     rng::AbstractRNG,
@@ -948,41 +1151,61 @@ function smi_2D_lfb_svec(
     estimated_RR::Float64,
     G::Int,
     W_theiler::Int,
-    apply_correction::Bool,
-    compute_vertical::Bool = false
+    apply_correction::Bool;
+    artefact_steps::Int = 1,
+    compute_vertical::Bool = false,
+    compute_horizontal::Bool = false,
+    K_min_probes::Int = 8,
+    K_max_probes::Int = 500,
+    probe_confidence_factor::Float64 = 2.5,
+    fallback_active_frac::Float64 = 0.75,
+    K_conv::Int = 50,
+    W_conv::Int = 5,
+    tol::Float64 = 1e-3,
+    min_samples::Int = 500,
+    max_search_factor::Int = 200,
+    route_out::Union{Base.RefValue{Symbol}, Nothing} = nothing
 ) where {T<:AbstractFloat}
     N = length(x)
     L_local = zeros(Float64, N)
-    V_local = compute_vertical ? zeros(Float64, N) : Float64[]
+    need_vh = compute_vertical || compute_horizontal
+    VH_local = need_vh ? zeros(Float64, N) : Float64[]
 
     min_dist = apply_correction ? max(1, W_theiler + 1) : 1
     L_tri = N - min_dist
     if L_tri < 1
-        return compute_vertical ? (L_local, V_local, 0) : (L_local, 0)
+        return _pack_sampler_return(L_local, VH_local, 0, compute_vertical, compute_horizontal)
     end
     total_effective_pairs = (L_tri * (L_tri + 1)) >> 1
-    max_searches = max(M * 200, total_effective_pairs << 1)
+    max_searches = max(M * max_search_factor, total_effective_pairs << 1)
 
-    # K_max = 500 garantiert konstante ~92% Aktivierungs-Konfidenz selbst bei dünnem RR = 0.005 (~4.8% Overhead):
     rr_clamped = clamp(estimated_RR, 0.005, 0.90)
-    estimated_tries_per_tile = clamp(ceil(Int, -2.5 / log1p(-rr_clamped)), 8, 500)
-    filter_ridge_on_activate = apply_correction && !compute_vertical
+    estimated_tries_per_tile = clamp(ceil(Int, -probe_confidence_factor / log1p(-rr_clamped)), K_min_probes, K_max_probes)
+    filter_ridge_on_activate = apply_correction && !need_vh
 
     # 1. Externe 2D-Kachel-Aktivierung
     cum_area, u_lo_arr, u_hi_arr, v_lo_arr, v_hi_arr, active_count, active_area = activate_tiles_2D(
-        rng, x, ε2, G, estimated_tries_per_tile, min_dist, filter_ridge_on_activate
+        rng, x, ε2, G, estimated_tries_per_tile, min_dist, filter_ridge_on_activate;
+        artefact_steps=artefact_steps
     )
     if active_count == 0
-        return compute_vertical ? (L_local, V_local, 0) : (L_local, 0)
+        return _pack_sampler_return(L_local, VH_local, 0, compute_vertical, compute_horizontal)
     end
 
-    # Adaptiver Fallback: Sind >75% der Fläche aktiv (homogenes Chaos/Rauschen),
-    # schalten wir direkt auf rand_sample_lfb_svec um (spart sogar searchsortedfirst!):
-    if active_area > 0.75 * total_effective_pairs
-        return rand_sample_lfb_svec(rng, x, ε2, M, W_theiler, apply_correction, compute_vertical)
+    # Adaptiver Fallback bei homogenem RP (> fallback_active_frac aktiv -> spart sogar searchsortedfirst!):
+    if active_area > fallback_active_frac * total_effective_pairs
+        if route_out !== nothing; route_out[] = :fallback_rand; end
+        return rand_sample_lfb_svec(
+            rng, x, ε2, M, W_theiler, apply_correction;
+            artefact_steps=artefact_steps,
+            compute_vertical=compute_vertical,
+            compute_horizontal=compute_horizontal,
+            K_conv=K_conv, W_conv=W_conv, tol=tol, min_samples=min_samples,
+            max_search_factor=max_search_factor
+        )
     end
 
-    K = 50; W_conv = 5; tol = 1e-3; min_samples = 500; next_conv_check = min_samples
+    next_conv_check = min_samples
     det_ring = zeros(Float64, W_conv); l_ring = zeros(Float64, W_conv)
     ring_idx = 1; history_count = 0; sum_n2_L = 0.0; sum_L2 = 0.0; count = 0; countAll = 0
 
@@ -990,8 +1213,7 @@ function smi_2D_lfb_svec(
         if countAll > max_searches; break; end
         countAll += 1
 
-        # 2. ZUFALLSZUG 1 — Flächengewichtete Kachel-Wahl über das Maßband `cum_area`:
-        # Wählt Kachel t mit exakter Wahrscheinlichkeit P(t) = A_t / active_area (<= 7 Vergleiche im L1-Cache).
+        # 2. ZUFALLSZUG 1 — Flächengewichtete Kachel-Wahl: P(Kachel t) = A_t / active_area
         r_area = rand(rng, 1:active_area)
         t = searchsortedfirst(cum_area, r_area)
 
@@ -1000,10 +1222,9 @@ function smi_2D_lfb_svec(
         @inbounds v_lo = v_lo_arr[t]
         @inbounds v_hi = v_hi_arr[t]
 
-        # 3. ZUFALLSZUG 2 — Gleichverteilter Pixel innerhalb Kachel t (Chance 1 / A_t):
-        # Produktregel: P(Pixel) = (A_t / active_area) * (1 / A_t) = 1 / active_area für JEDEN Pixel (0% Bias!).
+        # 3. ZUFALLSZUG 2 — Gleichverteilter Pixel innerhalb Kachel t: P(Pixel | t) = 1 / A_t
+        # Produktregel: P(Pixel) = (A_t / active_area) * (1 / A_t) = 1 / active_area (0% Flächenbias!)
         if u_lo == v_lo
-            # Diagonal-Kachel (Dreieck): lokales Branchless Triangle-Folding
             sr = u_hi - u_lo + 1
             a = rand(rng, 1:sr)
             b = rand(rng, 1:(sr + 1))
@@ -1013,7 +1234,6 @@ function smi_2D_lfb_svec(
             j_start = v_lo + dv
             i_start = u_lo + du + min_dist
         else
-            # Innen-Kachel (Rechteck): zwei direkte Integer-RNGs, 0 Wurzeln
             j_start = rand(rng, v_lo:v_hi)
             i_start = rand(rng, u_lo:u_hi) + min_dist
         end
@@ -1021,13 +1241,10 @@ function smi_2D_lfb_svec(
         d2 = sq_dist_svec(x, i_start, j_start)
         if d2 > ε2; continue; end
 
-        # 4. Vertikale/horizontale Strukturen IMMER auf rohem RP (VOR is_ridge!) messen
-        if compute_vertical
-            sample_vertical_at_seed!(V_local, x, i_start, j_start, ε2, N, min_dist)
+        if need_vh
+            sample_vert_horiz_at_seed!(VH_local, x, i_start, j_start, ε2, N, min_dist)
         end
-
-        # 5. Diagonale Strukturen (optional mit Seed-Ridge-Filter)
-        if apply_correction && !is_ridge(x, i_start, j_start, d2, N)
+        if apply_correction && !is_ridge(x, i_start, j_start, d2, N, artefact_steps)
             continue
         end
 
@@ -1048,7 +1265,7 @@ function smi_2D_lfb_svec(
         sum_L2   += ifelse(is_long, weight, 0.0)
 
         if count == next_conv_check
-            next_conv_check += K
+            next_conv_check += K_conv
             @inbounds det_ring[ring_idx] = sum_n2_L / count
             @inbounds l_ring[ring_idx]   = sum_L2 > 0.0 ? (sum_n2_L / sum_L2) : 0.0
             ring_idx = ifelse(ring_idx == W_conv, 1, ring_idx + 1)
@@ -1060,38 +1277,38 @@ function smi_2D_lfb_svec(
         end
     end
 
-    # Exakte Flächen-Hochskalierung für die globale RR (über Int128 gegen Überlauf):
     countAll_correct_scaled = Int(div(Int128(countAll) * total_effective_pairs, active_area))
-    return compute_vertical ? (L_local, V_local, countAll_correct_scaled) : (L_local, countAll_correct_scaled)
+    return _pack_sampler_return(L_local, VH_local, countAll_correct_scaled, compute_vertical, compute_horizontal)
 end
 
 
 # ==============================================================================
-# BLOCK 7: EXAKTE O(N²)-REFERENZ (get_hist_woRP_2) & RQA-AUSWERTUNG (compute_rqa_measures)
+# BLOCK 7: EXAKTE O(N²)-REFERENZ (get_hist_woRP_2) & RQA-AUSWERTUNG
 # ==============================================================================
 
 """
-    get_hist_woRP_2(x, ε, apply_artefact_correction=false; compute_vertical=false,
-                    W_theiler=nothing, rng=default_rng())
+    get_hist_woRP_2(x, ε, apply_artefact_correction=false; kwargs...)
 
-Exakte deterministische O(N²) Referenz-Baseline (ohne `seed_only_mode`):
-- Ohne Korrektur: Klassisches RP-Histogramm über alle Diagonalen d = 1..(N-1).
-- Mit Korrektur : Theiler-Ausschluss + exakter algebraischer Grenzwert unseres Seed-Ridge-Samplers
-                  (`L[cnt] += ridge_cnt / cnt`, 0% Bias für M -> ∞).
-- `compute_vertical=true`: Berechnet zusätzlich das exakte vertikale Histogramm `V` des vollen N×N RPs.
-- `W_theiler`: Optional festes Theiler-Fenster übergeben (für exakten 1:1-Vergleich mit den Samplern).
+Exakte deterministische O(N²) Referenz-Baseline (ohne `seed_only_mode` — exakt konsistent zu den Samplern!):
+- Diagonale: bei `apply_artefact_correction=true` exaktes Äquivalent `ridge_cnt / cnt` + Theiler-Fenster.
+- Vertikal/Horizontal: exakte Vollmatrix-Histogramme im gesamten symmetrischen N×N RP (ohne `is_ridge`!).
 """
 function get_hist_woRP_2(
     x::AbstractVector{<:SVector},
     ε::T,
     apply_artefact_correction::Bool = false;
+    artefact_steps::Int = 1,
     compute_vertical::Bool = false,
+    compute_horizontal::Bool = false,
     W_theiler::Union{Int, Nothing} = nothing,
+    W_samples::Int = 5,
+    sojourn_max_misses::Int = 3,
     rng::AbstractRNG = Random.default_rng()
 ) where {T<:AbstractFloat}
     N = length(x)
     L = zeros(Float64, N)
-    V = compute_vertical ? zeros(Float64, N) : Float64[]
+    need_vh = compute_vertical || compute_horizontal
+    VH = need_vh ? zeros(Float64, N) : Float64[]
     ε2 = ε^2
 
     W_used = if !apply_artefact_correction
@@ -1099,11 +1316,11 @@ function get_hist_woRP_2(
     elseif W_theiler !== nothing
         W_theiler
     else
-        estimate_W(rng, x, ε2)
+        estimate_W(rng, x, ε2; n_samples=W_samples, max_misses=sojourn_max_misses)
     end
     d_start = apply_artefact_correction ? max(1, W_used + 1) : 1
 
-    # 1. Exakte diagonale Linien (oberes Dreieck: d = r - c >= d_start)
+    # 1. Diagonale Linien (oberes Dreieck: d = r - c >= d_start)
     @inbounds for d in d_start:(N - 1)
         cnt = 0
         ridge_cnt = 0
@@ -1112,12 +1329,10 @@ function get_hist_woRP_2(
             D2 = sq_dist_svec(x, r, c)
             if D2 <= ε2
                 cnt += 1
-                if apply_artefact_correction && is_ridge(x, r, c, D2, N)
+                if apply_artefact_correction && is_ridge(x, r, c, D2, N, artefact_steps)
                     ridge_cnt += 1
                 end
             elseif cnt > 0
-                # Exaktes deterministisches Äquivalent zum bidirektionalen Seed-Ridge-Sampling:
-                # Σ_(r Ridge-Punkte auf dem Segment) (1 / cnt) == ridge_cnt / cnt!
                 L[cnt] += apply_artefact_correction ? (ridge_cnt / cnt) : 1.0
                 cnt = 0
                 ridge_cnt = 0
@@ -1128,55 +1343,55 @@ function get_hist_woRP_2(
         end
     end
 
-    # 2. Exakte vertikale Linien im gesamten symmetrischen N×N RP (IMMER ohne is_ridge!)
-    if compute_vertical
+    # 2. Exakte vertikale (= horizontale) Linien im gesamten symmetrischen N×N RP (IMMER ohne is_ridge!)
+    if need_vh
         @inbounds for j in 1:N
             cnt = 0
             for i in 1:N
                 if abs(i - j) >= d_start && sq_dist_svec(x, i, j) <= ε2
                     cnt += 1
                 elseif cnt > 0
-                    V[cnt] += 1.0
+                    VH[cnt] += 1.0
                     cnt = 0
                 end
             end
             if cnt > 0
-                V[cnt] += 1.0
+                VH[cnt] += 1.0
             end
         end
     end
 
-    return compute_vertical ? (L, V) : L
+    if compute_vertical && compute_horizontal
+        return L, VH, copy(VH)
+    elseif need_vh
+        return L, VH
+    else
+        return L
+    end
 end
 
 """
-    compute_rqa_measures(L_hist, count_denom; V_hist=nothing, compute_extended=false, l_min=2, v_min=2)
+    compute_rqa_measures(L_hist, count_denom; V_hist=nothing, H_hist=nothing,
+                         compute_extended=false, l_min=2, v_min=2)
 
 Allokationsfreie O(N)-Berechnung aller RQA-Maße (Marwan et al., 2007):
-- Pflicht-Kern (`compute_extended=false`, `V_hist=nothing`): `(RR, DET, L, ENTR)`
-- Optional vertikal (`V_hist !== nothing`)                 : zusätzlich `(LAM, TT)`
-- Optional erweitert (`compute_extended=true`)             : zusätzlich `(L_max, DIV)`
-                                                             (und mit `V_hist`: zusätzlich `V_max, V_ENTR`)
-
-Hinweise:
-- `count_denom`: Für Sampler `countAll_scaled`, für Baseline `L_tri * (L_tri + 1) >> 1`.
-- `LAM`, `TT`, `DET`, `L`, `ENTR` sind skaleninvariante Quotienten (hängen nicht von `count_denom` ab).
+- Pflicht-Kern (`compute_extended=false`, ohne V/H): `(RR, DET, L, ENTR)`
+- Mit `compute_extended=true`                      : zusätzlich `(L_max, DIV)`
+- Mit `V_hist !== nothing`                         : zusätzlich `(LAM, TT)` (+ `V_max, V_ENTR` falls extended)
+- Mit `H_hist !== nothing`                         : zusätzlich `(LAM_H, TT_H)` (+ `H_max, H_ENTR` falls extended)
 """
 function compute_rqa_measures(
     L_hist::AbstractVector{<:Real},
     count_denom::Real;
     V_hist::Union{AbstractVector{<:Real}, Nothing} = nothing,
+    H_hist::Union{AbstractVector{<:Real}, Nothing} = nothing,
     compute_extended::Bool = false,
     l_min::Int = 2,
     v_min::Int = 2
 )
+    # 1. Diagonale Pflichtmaße (RR, DET, L, ENTR) + optional (L_max, DIV)
     N = length(L_hist)
-    sum_all_pts = 0.0
-    sum_diag_pts = 0.0
-    sum_diag_lines = 0.0
-    L_max = 0
-
-    # 1. Pass über diagonales Histogramm: Pflicht-Summen & L_max (dient als enge Obergrenze für ENTR)
+    sum_all_pts = 0.0; sum_diag_pts = 0.0; sum_diag_lines = 0.0; L_max = 0
     @inbounds for l in 1:N
         c = Float64(L_hist[l])
         if c > 0.0
@@ -1190,11 +1405,9 @@ function compute_rqa_measures(
         end
     end
 
-    RR  = count_denom > 0 ? (sum_all_pts / count_denom) : 0.0
-    DET = sum_all_pts > 0.0 ? (sum_diag_pts / sum_all_pts) : 0.0
-    L   = sum_diag_lines > 0.0 ? (sum_diag_pts / sum_diag_lines) : 0.0
-
-    # Shannon-Entropie der diagonalen Linienlängenverteilung (natürlicher Logarithmus nach Marwan et al., 2007)
+    RR   = count_denom > 0 ? (sum_all_pts / count_denom) : 0.0
+    DET  = sum_all_pts > 0.0 ? (sum_diag_pts / sum_all_pts) : 0.0
+    L    = sum_diag_lines > 0.0 ? (sum_diag_pts / sum_diag_lines) : 0.0
     ENTR = 0.0
     if sum_diag_lines > 0.0
         inv_lines = 1.0 / sum_diag_lines
@@ -1207,108 +1420,228 @@ function compute_rqa_measures(
         end
     end
 
-    if V_hist === nothing
-        if compute_extended
-            DIV = L_max > 0 ? (1.0 / L_max) : 0.0
-            return (RR = RR, DET = DET, L = L, ENTR = ENTR, L_max = L_max, DIV = DIV)
-        else
-            return (RR = RR, DET = DET, L = L, ENTR = ENTR)
-        end
-    end
-
-    # 2. Optional: Vertikale RQA-Maße aus V_hist (Pflicht: LAM, TT; erweitert: V_max, V_ENTR)
-    sum_v_all = 0.0
-    sum_v_pts = 0.0
-    sum_v_lines = 0.0
-    V_max = 0
-    @inbounds for v in 1:length(V_hist)
-        c = Float64(V_hist[v])
-        if c > 0.0
-            pts = v * c
-            sum_v_all += pts
-            if v >= v_min
-                sum_v_pts += pts
-                sum_v_lines += c
-                V_max = v
-            end
-        end
-    end
-
-    LAM = sum_v_all > 0.0 ? (sum_v_pts / sum_v_all) : 0.0
-    TT  = sum_v_lines > 0.0 ? (sum_v_pts / sum_v_lines) : 0.0
-
-    if compute_extended
+    res = if compute_extended
         DIV = L_max > 0 ? (1.0 / L_max) : 0.0
-        V_ENTR = 0.0
-        if sum_v_lines > 0.0
-            inv_v = 1.0 / sum_v_lines
-            @inbounds for v in v_min:V_max
-                c = Float64(V_hist[v])
-                if c > 0.0
-                    p = c * inv_v
-                    V_ENTR -= p * log(p)
+        (RR = RR, DET = DET, L = L, ENTR = ENTR, L_max = L_max, DIV = DIV)
+    else
+        (RR = RR, DET = DET, L = L, ENTR = ENTR)
+    end
+
+    # Interner Helfer für ein vertikales oder horizontales Histogramm:
+    @inline function _vh_stats(hist::AbstractVector{<:Real})
+        s_all = 0.0; s_pts = 0.0; s_lines = 0.0; vmax = 0
+        @inbounds for v in 1:length(hist)
+            c = Float64(hist[v])
+            if c > 0.0
+                pts = v * c
+                s_all += pts
+                if v >= v_min
+                    s_pts += pts
+                    s_lines += c
+                    vmax = v
                 end
             end
         end
-        return (
-            RR = RR, DET = DET, L = L, ENTR = ENTR, L_max = L_max, DIV = DIV,
-            LAM = LAM, TT = TT, V_max = V_max, V_ENTR = V_ENTR
-        )
-    else
-        return (RR = RR, DET = DET, L = L, ENTR = ENTR, LAM = LAM, TT = TT)
+        lam = s_all > 0.0 ? (s_pts / s_all) : 0.0
+        tt  = s_lines > 0.0 ? (s_pts / s_lines) : 0.0
+        ventr = 0.0
+        if compute_extended && s_lines > 0.0
+            inv_v = 1.0 / s_lines
+            @inbounds for v in v_min:vmax
+                c = Float64(hist[v])
+                if c > 0.0
+                    p = c * inv_v
+                    ventr -= p * log(p)
+                end
+            end
+        end
+        return lam, tt, vmax, ventr
     end
+
+    # 2. Optional vertikale Maße anhängen
+    if V_hist !== nothing
+        LAM, TT, V_max, V_ENTR = _vh_stats(V_hist)
+        res = compute_extended ?
+            merge(res, (LAM = LAM, TT = TT, V_max = V_max, V_ENTR = V_ENTR)) :
+            merge(res, (LAM = LAM, TT = TT))
+    end
+
+    # 3. Optional horizontale Maße anhängen
+    if H_hist !== nothing
+        LAM_H, TT_H, H_max, H_ENTR = _vh_stats(H_hist)
+        res = compute_extended ?
+            merge(res, (LAM_H = LAM_H, TT_H = TT_H, H_max = H_max, H_ENTR = H_ENTR)) :
+            merge(res, (LAM_H = LAM_H, TT_H = TT_H))
+    end
+
+    return res
 end
 
 
 # ==============================================================================
-# BLOCK 8: OPTIONALE BENCHMARK-WRAPPER (für 1D vs. 2D vs. Auto Vergleich!)
-# Nutzen exakt dieselben optimierten Bausteine ohne Code-Duplikation.
+# BLOCK 8: DEDIZIERTE BENCHMARK-WRAPPER (hybrid1_smi_1D & hybrid1_smi_2D)
+# Exponieren exakt dieselben Parameter wie hybrid_auto für faire 1D-vs-2D-vs-Auto-Benchmarks!
 # ==============================================================================
 
 """
-Erzwingt nach dem Periodizitätscheck immer den 1D-SMI-Pfad (für direkte 1D-vs-2D-vs-Auto-Benchmarks).
+    hybrid1_smi_1D(x, ε, M; kwargs...)
+
+Erzwingt nach dem Periodizitätscheck immer den 1D-Diagonal-SMI-Pfad (mit internem >75%-Fallback).
 """
 function hybrid1_smi_1D(
-    x::AbstractVector{<:SVector}, ε::T, M::Int;
-    s::Union{Float64, Nothing} = nothing,
+    x::AbstractVector{<:SVector},
+    ε::T,
+    M::Int;
     epsilon_quantile::Bool = false,
     apply_artefact_correction::Bool = false,
     compute_vertical::Bool = false,
-    rng::AbstractRNG = Random.default_rng()
+    compute_horizontal::Bool = false,
+    target_rr::Float64 = 0.05,
+    eps_samples::Int = 100000,
+    W_theiler::Union{Int, Nothing} = nothing,
+    W_soujorn::Union{Int, Nothing} = nothing,
+    W_samples::Int = 5,
+    sojourn_max_misses::Int = 3,
+    artefact_steps::Int = 1,
+    check_length::Union{Int, Nothing} = nothing,
+    period_max_misses::Int = 3,
+    period_equidistance_error::Int = 2,
+    max_fails::Int = 80,
+    max_steps::Int = 2500,
+    max_diags_check::Int = 5,
+    rr_samples::Int = 2000,
+    B_1D::Int = 64,
+    s::Union{Float64, Nothing} = nothing,
+    K_min_probes::Int = 8,
+    K_max_probes::Int = 500,
+    probe_confidence_factor::Float64 = 2.5,
+    fallback_active_frac::Float64 = 0.75,
+    max_search_factor::Int = 200,
+    K_conv::Int = 50,
+    W_conv::Int = 5,
+    tol::Float64 = 1e-3,
+    min_samples::Int = 500,
+    rng::AbstractRNG = Random.default_rng(),
+    route_out::Union{Base.RefValue{Symbol}, Nothing} = nothing
 ) where {T<:AbstractFloat}
     N = length(x)
-    ε2 = epsilon_quantile ? T(estimate_epsilon_sq_by_rr(rng, x, 0.05; samples=100000)) : ε^2
-    W_theiler = estimate_W(rng, x, ε2)
-    W_soujorn = max(3, W_theiler)
-    if check_periodicity_block(x, N, clamp(N ÷ 20, 15, 100), 3, 2, W_soujorn, 45, ε2)
-        return rand_sample_lfb_svec(rng, x, ε2, M, W_theiler, apply_artefact_correction, compute_vertical)
+    ε2 = epsilon_quantile ? T(estimate_epsilon_sq_by_rr(rng, x, target_rr; samples=eps_samples)) : ε^2
+    W_t = W_theiler !== nothing ? W_theiler : estimate_W(rng, x, ε2; n_samples=W_samples, max_misses=sojourn_max_misses)
+    W_s = W_soujorn !== nothing ? W_soujorn : max(3, W_t)
+    cl = check_length !== nothing ? check_length : clamp(N ÷ 20, 15, 100)
+
+    is_periodic, _, _, _ = check_periodicity_block(
+        x, N, cl, period_max_misses, period_equidistance_error, W_s, max_fails, ε2;
+        max_steps=max_steps, max_diags_check=max_diags_check, B_1D=B_1D
+    )
+    if is_periodic
+        if route_out !== nothing; route_out[] = :periodic_rand; end
+        return rand_sample_lfb_svec(
+            rng, x, ε2, M, W_t, apply_artefact_correction;
+            artefact_steps=artefact_steps, compute_vertical=compute_vertical,
+            compute_horizontal=compute_horizontal, K_conv=K_conv, W_conv=W_conv,
+            tol=tol, min_samples=min_samples, max_search_factor=max_search_factor
+        )
     end
-    filter_ridge = apply_artefact_correction && !compute_vertical
-    rr_probe, _ = estimate_RR_and_drift_svec(rng, x, ε2, W_theiler, apply_artefact_correction, filter_ridge)
-    estimated_RR = (epsilon_quantile && !apply_artefact_correction) ? 0.05 : rr_probe
-    return smi_1D_lfb_svec(rng, x, ε2, M, estimated_RR, s, W_theiler, apply_artefact_correction, compute_vertical)
+
+    need_vh = compute_vertical || compute_horizontal
+    filter_ridge = apply_artefact_correction && !need_vh
+    rr_probe, _ = estimate_RR_and_drift_svec(
+        rng, x, ε2, W_t, apply_artefact_correction, filter_ridge;
+        artefact_steps=artefact_steps, rr_samples=rr_samples
+    )
+    estimated_RR = (epsilon_quantile && !apply_artefact_correction) ? target_rr : rr_probe
+
+    if route_out !== nothing; route_out[] = :smi_1D; end
+    return smi_1D_lfb_svec(
+        rng, x, ε2, M, estimated_RR, s, W_t, apply_artefact_correction;
+        artefact_steps=artefact_steps, compute_vertical=compute_vertical,
+        compute_horizontal=compute_horizontal, B_1D=B_1D,
+        K_min_probes=K_min_probes, K_max_probes=K_max_probes,
+        probe_confidence_factor=probe_confidence_factor,
+        fallback_active_frac=fallback_active_frac,
+        K_conv=K_conv, W_conv=W_conv, tol=tol, min_samples=min_samples,
+        max_search_factor=max_search_factor, route_out=route_out
+    )
 end
 
 """
-Erzwingt nach dem Periodizitätscheck immer den 2D-SMI-Pfad (für direkte 1D-vs-2D-vs-Auto-Benchmarks).
+    hybrid1_smi_2D(x, ε, M; kwargs...)
+
+Erzwingt nach dem Periodizitätscheck immer den 2D-Kachel-SMI-Pfad (mit internem >75%-Fallback).
 """
 function hybrid1_smi_2D(
-    x::AbstractVector{<:SVector}, ε::T, M::Int;
-    G::Int = 12,
+    x::AbstractVector{<:SVector},
+    ε::T,
+    M::Int;
     epsilon_quantile::Bool = false,
     apply_artefact_correction::Bool = false,
     compute_vertical::Bool = false,
-    rng::AbstractRNG = Random.default_rng()
+    compute_horizontal::Bool = false,
+    target_rr::Float64 = 0.05,
+    eps_samples::Int = 100000,
+    W_theiler::Union{Int, Nothing} = nothing,
+    W_soujorn::Union{Int, Nothing} = nothing,
+    W_samples::Int = 5,
+    sojourn_max_misses::Int = 3,
+    artefact_steps::Int = 1,
+    check_length::Union{Int, Nothing} = nothing,
+    period_max_misses::Int = 3,
+    period_equidistance_error::Int = 2,
+    max_fails::Int = 80,
+    max_steps::Int = 2500,
+    max_diags_check::Int = 5,
+    rr_samples::Int = 2000,
+    G::Int = 12,
+    K_min_probes::Int = 8,
+    K_max_probes::Int = 500,
+    probe_confidence_factor::Float64 = 2.5,
+    fallback_active_frac::Float64 = 0.75,
+    max_search_factor::Int = 200,
+    K_conv::Int = 50,
+    W_conv::Int = 5,
+    tol::Float64 = 1e-3,
+    min_samples::Int = 500,
+    rng::AbstractRNG = Random.default_rng(),
+    route_out::Union{Base.RefValue{Symbol}, Nothing} = nothing
 ) where {T<:AbstractFloat}
     N = length(x)
-    ε2 = epsilon_quantile ? T(estimate_epsilon_sq_by_rr(rng, x, 0.05; samples=100000)) : ε^2
-    W_theiler = estimate_W(rng, x, ε2)
-    W_soujorn = max(3, W_theiler)
-    if check_periodicity_block(x, N, clamp(N ÷ 20, 15, 100), 3, 2, W_soujorn, 45, ε2)
-        return rand_sample_lfb_svec(rng, x, ε2, M, W_theiler, apply_artefact_correction, compute_vertical)
+    ε2 = epsilon_quantile ? T(estimate_epsilon_sq_by_rr(rng, x, target_rr; samples=eps_samples)) : ε^2
+    W_t = W_theiler !== nothing ? W_theiler : estimate_W(rng, x, ε2; n_samples=W_samples, max_misses=sojourn_max_misses)
+    W_s = W_soujorn !== nothing ? W_soujorn : max(3, W_t)
+    cl = check_length !== nothing ? check_length : clamp(N ÷ 20, 15, 100)
+
+    is_periodic, _, _, _ = check_periodicity_block(
+        x, N, cl, period_max_misses, period_equidistance_error, W_s, max_fails, ε2;
+        max_steps=max_steps, max_diags_check=max_diags_check
+    )
+    if is_periodic
+        if route_out !== nothing; route_out[] = :periodic_rand; end
+        return rand_sample_lfb_svec(
+            rng, x, ε2, M, W_t, apply_artefact_correction;
+            artefact_steps=artefact_steps, compute_vertical=compute_vertical,
+            compute_horizontal=compute_horizontal, K_conv=K_conv, W_conv=W_conv,
+            tol=tol, min_samples=min_samples, max_search_factor=max_search_factor
+        )
     end
-    filter_ridge = apply_artefact_correction && !compute_vertical
-    rr_probe, _ = estimate_RR_and_drift_svec(rng, x, ε2, W_theiler, apply_artefact_correction, filter_ridge)
-    estimated_RR = (epsilon_quantile && !apply_artefact_correction) ? 0.05 : rr_probe
-    return smi_2D_lfb_svec(rng, x, ε2, M, estimated_RR, G, W_theiler, apply_artefact_correction, compute_vertical)
+
+    need_vh = compute_vertical || compute_horizontal
+    filter_ridge = apply_artefact_correction && !need_vh
+    rr_probe, _ = estimate_RR_and_drift_svec(
+        rng, x, ε2, W_t, apply_artefact_correction, filter_ridge;
+        artefact_steps=artefact_steps, rr_samples=rr_samples
+    )
+    estimated_RR = (epsilon_quantile && !apply_artefact_correction) ? target_rr : rr_probe
+
+    if route_out !== nothing; route_out[] = :smi_2D; end
+    return smi_2D_lfb_svec(
+        rng, x, ε2, M, estimated_RR, G, W_t, apply_artefact_correction;
+        artefact_steps=artefact_steps, compute_vertical=compute_vertical,
+        compute_horizontal=compute_horizontal,
+        K_min_probes=K_min_probes, K_max_probes=K_max_probes,
+        probe_confidence_factor=probe_confidence_factor,
+        fallback_active_frac=fallback_active_frac,
+        K_conv=K_conv, W_conv=W_conv, tol=tol, min_samples=min_samples,
+        max_search_factor=max_search_factor, route_out=route_out
+    )
 end
