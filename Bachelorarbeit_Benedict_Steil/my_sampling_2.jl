@@ -72,14 +72,14 @@ function hybrid_auto(
     sparse_gap_factor::Float64 = 2.0,                  # Mindest-Gap langer Diagonalen in Vielfachen einer 1D-Boxbreite                                 ??
     min_sparse_diags::Int = 2,                         # Mindestzahl gefundener langer Diagonalen für Gap-Trigger
     sparse_rr_thresh::Float64 = 0.05,                  # Max. globale RR, damit Gap-Trigger smi_1D aktiviert (2-Torus/SNA)                              ??
-    target_diags::Int = 3,                             # Testparameter für :ratio_only (Mindestzahl langer Diagonalen)
-    smi_1D_ratio_diags_RR::Float64 = 40.0,             # Testparameter für :ratio_only (Schwelle long_lines / estimated_RR)
+    target_diags::Int = 3,                             # Testparameter für :ratio_only (Mindestzahl langer Diagonalen)                                  ??
+    smi_1D_ratio_diags_RR::Float64 = 40.0,             # Testparameter für :ratio_only (Schwelle long_lines / estimated_RR)                             ??
     # --- Parameter für SMI-1D & SMI-2D (Phase 5 & 6) ---
-    B_1D::Int = 64,                                    # Feste skaleninvariante Boxanzahl für smi_1D (~3.9% Overhead)
-    s::Union{Float64, Nothing} = nothing,              # Optionaler alter Box-Faktor (überschreibt B_1D mit M*s, falls != nothing)
-    G::Int = 12,                                       # Gitterteile pro Achse in smi_2D (G=12 -> 78 Kacheln, ~4.8% Overhead)
-    K_min_probes::Int = 8,                             # Mindest-Aktivierungsproben pro Box/Kachel
-    K_max_probes::Int = 500,                           # Obergrenze Aktivierungsproben (500 verhindert RR-Bias bei RR=0.005!)
+    B_1D::Int = 64,                                    # Feste skaleninvariante Boxanzahl für smi_1D (~3.9% Overhead)                                   ??
+    s::Union{Float64, Nothing} = nothing,              # Optionaler alter Box-Faktor (überschreibt B_1D mit M*s, falls != nothing)                      ??
+    G::Int = 12,                                       # Gitterteile pro Achse in smi_2D (G=12 -> 78 Kacheln, ~4.8% Overhead)                           ??
+    K_min_probes::Int = 8,                             # Mindest-Aktivierungsproben pro Box/Kachel                                                      ??
+    K_max_probes::Int = 500,                           # Obergrenze Aktivierungsproben (500 verhindert RR-Bias bei RR=0.005!)                           ??
     probe_confidence_factor::Float64 = 2.5,            # Konfidenzexponent: 1 - exp(-2.5) ≈ 91.8% Aktivierungssicherheit
     fallback_active_frac::Float64 = 0.75,              # Ab >75% aktiver Fläche -> Fallback auf wurzelfreies rand_sample
     max_search_factor::Int = 200,                      # Notausstiegs-Faktor: max_searches = max(M * factor, 2 * eff_pairs)
@@ -90,7 +90,7 @@ function hybrid_auto(
     min_samples::Int = 500,                            # Mindestanzahl gefundener Linien vor erster Konvergenzprüfung
     # --- RNG & Diagnose ---
     rng::AbstractRNG = Random.default_rng(),           # Zufallsgenerator (für Reproduzierbarkeit z.B. MersenneTwister(42))
-    route_out::Union{Base.RefValue{Symbol}, Nothing} = nothing # Optional: speichert gewählten Pfad (:periodic_rand, :smi_1D, :smi_2D, :fallback_rand)
+    route_out::Union{Base.RefValue{Symbol}, Nothing} = nothing # Optional: speichert gewählten Pfad (:periodic_rand, :smi_1D, :smi_2D, :fallback_rand) ??
 ) where {T<:AbstractFloat}
 
     # --- PHASE 1: Basisgrößen definieren ---
@@ -98,13 +98,13 @@ function hybrid_auto(
 
     # Quadrierter Schwellenwert ε² vermeidet Millionen teurer sqrt()-Aufrufe bei Distanzprüfungen:
     ε2 = if epsilon_quantile
-        T(estimate_epsilon_sq_by_rr(rng, x, target_rr; samples=eps_samples))
+        T(estimate_epsilon_sq_by_rr(rng, x, target_rr; samples=eps_samples))                                                                            # was macht T()?
     else
         ε^2
     end
 
     # Theiler-Fenster (Autokorrelations-/Verweilzeit) und Sojourn-Sprungweite bestimmen:
-    W_t = W_theiler !== nothing ? W_theiler : estimate_W(rng, x, ε2; n_samples=W_samples, max_misses=sojourn_max_misses)
+    W_t = W_theiler !== nothing ? W_theiler : estimate_W(rng, x, ε2; n_samples=W_samples, max_misses=sojourn_max_misses)                               # auswirkungen der extraabgfrage auf die dauer von hybrid?? ist ja nur um die optimale definition zu finden, für die parameterdefinitionstests.
     W_s = W_soujorn !== nothing ? W_soujorn : max(3, W_t)
 
     # Effektive Mindestlänge einer "langen" Diagonale im Periodizitätscheck:
@@ -112,7 +112,7 @@ function hybrid_auto(
 
     # --- PHASE 2 & 3: O(1)-Periodizitäts- & Sparse-Diagonal-Check ---
     # Läuft VOR der 2000-Proben-RR-Sonde -> periodische Systeme sparen den gesamten RR-Check!
-    is_periodic, has_sparse_long_diags, n_long_diags, _mean_gap = check_periodicity_block(
+    is_periodic, has_sparse_long_diags, n_long_diags, _mean_gap = check_periodicity_block(                                                            # hier wird ein bunch von werten gespeichert. nötig? verlangsamt?
         x, N, cl, period_max_misses, period_equidistance_error, W_s, max_fails, ε2;
         max_steps=max_steps, max_diags_check=max_diags_check,
         B_1D=B_1D, sparse_gap_factor=sparse_gap_factor, min_sparse_diags=min_sparse_diags
@@ -120,7 +120,7 @@ function hybrid_auto(
 
     if is_periodic
         # Periodisches System erkannt -> 0 Box-Overhead, direkt wurzelfreies Branchless Triangle-Folding!
-        if route_out !== nothing; route_out[] = :periodic_rand; end
+        if route_out !== nothing; route_out[] = :periodic_rand; end                                                                                    # was sit das ? wozu? optimal?
         return rand_sample_lfb_svec(
             rng, x, ε2, M, W_t, apply_artefact_correction;
             artefact_steps=artefact_steps,
@@ -134,8 +134,8 @@ function hybrid_auto(
     # --- PHASE 4: 0-Kosten 4-Zonen-RR- & χ²-Drift-Prüfung (nur für nicht-periodische Systeme!) ---
     # WICHTIG: Bei aktivem Vertikal-/Horizontal-Caching dürfen wir Boxen/Sonde NICHT über is_ridge filtern,
     # weil rein vertikale laminare Blöcke sonst durch den Diagonal-Ridge-Filter verloren gingen.
-    need_vh = compute_vertical || compute_horizontal
-    filter_ridge_on_probe = apply_artefact_correction && !need_vh
+    need_vh = compute_vertical || compute_horizontal                                                                                # was?? wozu?? optimal??
+    filter_ridge_on_probe = apply_artefact_correction && !need_vh                                                                   # was hat das eine mit dme anderen zu tun?? weshalb hier nötig zu definieren?
 
     rr_probe, is_pure_drift = estimate_RR_and_drift_svec(
         rng, x, ε2, W_t, apply_artefact_correction, filter_ridge_on_probe;
@@ -148,11 +148,11 @@ function hybrid_auto(
     )
 
     # Falls Quantil-ε ohne Artefaktkorrektur genutzt wurde, kennen wir die wahre globale RR exakt (= target_rr):
-    estimated_RR = (epsilon_quantile && !apply_artefact_correction) ? target_rr : rr_probe
+    estimated_RR = (epsilon_quantile && !apply_artefact_correction) ? target_rr : rr_probe                                          # gehört dies nicht vor estimate_RR_and_drift? was hat !apply_corr hier mit irgendwas zu tun?
 
     # --- PHASE 5 & 6: Routing-Entscheidung zwischen smi_1D und smi_2D ---
-    use_1D = if routing_mode === :auto_chi2_gap
-        # Standard (First-Principles-Optimum):
+    use_1D = if routing_mode === :auto_chi2_gap                                                                                     # diese routing scheiße ist nur nötig, wenn die zwei anderen varianten überhaupt getestet werden sollten, welches ich bezweifle!?
+        # Standard (First-Principles-Optimum):                                                                                      # was ist diese schreibweise "=== :...." ? wie sicher ist welches ausmaß an relevanz der starken trennung der langen diagonalen und der gesamt estimated_RR für smi_1D oder 2D nutzen?? sollte ich das noch geneinander testen? oder gibt es dazu daten deren quellen du mir geben kannst?
         # 1) Statistisch gesicherter, stationärer Drift (χ²) ODER
         # 2) Spärliche lange Diagonalen mit großen weißen Lücken (z.B. quasi-periodischer 2-Torus / SNA)
         is_pure_drift || (has_sparse_long_diags && estimated_RR < sparse_rr_thresh)
@@ -213,7 +213,7 @@ Berechnet die quadrierte euklidische Distanz ||x[i] - x[j]||₂² zweier Phasenr
     # Julia entrollt `sum(abs2, p_i - p_j)` zur Compile-Zeit in direkte SIMD-Registerbefehle (0 Schleifen-Overhead).
     @inbounds p_i = x[i]
     @inbounds p_j = x[j]
-    return sum(abs2, p_i - p_j)
+    return sum(abs2, p_i - p_j)                                                                                             # sum() verstehe ich, aber was ist abs2 sum(abs2, vektor)
 end
 
 """
@@ -240,18 +240,18 @@ function estimate_epsilon_sq_by_rr(
     D2_samples = Vector{T}(undef, actual_samples)
 
     @inbounds for k in 1:actual_samples
-        # Branchless Triangle-Folding auf dem Rechteck L_tri × (L_tri + 1) für min_dist = 1:
-        a = rand(rng, 1:L_tri)
-        b = rand(rng, 1:(L_tri + 1))
-        is_upper = a < b
-        j = ifelse(is_upper, a, L_tri + 1 - a)
+        # Branchless Triangle-Folding auf dem Rechteck L_tri × (L_tri + 1) für min_dist = 1:                               # L_tri und L_tri+1 nur, damit die gewissheit gegeben ist, dass falls a>=b beide maximal L_tri sein können?
+        a = rand(rng, 1:L_tri)                                                                                             # aber ginge das nicht auch mit 1  bis L_tri beide?
+        b = rand(rng, 1:(L_tri + 1))                                                                                       # mit dem hintergrund, dass doch L_tri+1 genau die hälfte der wahrscheinlihckeit hat, mit welcher alle 1 bis L_tri werte gezogen werden?!?
+        is_upper = a < b                                                                                                   # und damit liegt keine gleichverteilung vor UND wir ziehen möglicherweise aus der diag, welche wir vermeiden wollen, da min_dist = W_theiler+1
+        j = ifelse(is_upper, a, L_tri + 1 - a)                                                                             # und dann L_tri + 1 = N - W_theiler + 1 - 1
         i = ifelse(is_upper, b, L_tri + 2 - b)
         D2_samples[k] = sq_dist_svec(x, i, j)
     end
 
     # In-place Quickselect in O(actual_samples) statt O(n log n) für volle Sortierung:
-    return quantile!(D2_samples, target_rr)
-end
+    return quantile!(D2_samples, target_rr)                                                                                # Was genau macht quantile!()?? findet den wert unter welchem target_rr elemente liegen? wie? und was genau ist die ausgabe?
+end                                                                                                                        #  gibt es einen schnelleren und oder besseren weg?
 
 """
     sample_sojourn_time(rng, x, ε2, N; max_misses=3)
@@ -266,7 +266,7 @@ in der ε-Umgebung (bis mehr als `max_misses` weiße Pixel am Stück auftreten).
     N::Int;
     max_misses::Int = 3
 ) where {T<:AbstractFloat}
-    idx = rand(rng, 2:N) # Zufälliger Referenzzeitpunkt auf der Hauptdiagonale
+    idx = rand(rng, 2:N) # Zufälliger Referenzzeitpunkt auf der Hauptdiagonale                                           # weshalb 2 bis N? damit wir in jedem Fall im oberen dreieck sein können. siehe j berechnung
     misses = 0
     j = idx - 1          # Einziger Laufindex rückwärts (minimaler CPU-Registerdruck)
     last_black_W = 0
@@ -296,21 +296,21 @@ Schätzt das Theiler-Fenster W_theiler als robusten Median aus `n_samples` unabh
     max_misses::Int = 3
 ) where {T<:AbstractFloat}
     N = length(x)
-    if N < 2
+    if N < 2                                                                                                            # was ist das für ein eklatanter safety, ist der nötig?
         return 0
     end
-    # Zero-Allocation Fast-Path für den Standardfall n_samples == 5 (komplett auf dem Stack):
+    # Zero-Allocation Fast-Path für den Standardfall n_samples == 5 (komplett auf dem Stack):                           # wehsalb 5? wegen des schenllen speichers und alles darüber der langsame speicher?
     if n_samples == 5
         w1 = sample_sojourn_time(rng, x, ε2, N; max_misses=max_misses)
         w2 = sample_sojourn_time(rng, x, ε2, N; max_misses=max_misses)
         w3 = sample_sojourn_time(rng, x, ε2, N; max_misses=max_misses)
         w4 = sample_sojourn_time(rng, x, ε2, N; max_misses=max_misses)
         w5 = sample_sojourn_time(rng, x, ε2, N; max_misses=max_misses)
-        return round(Int, median(SVector(w1, w2, w3, w4, w5)))
+        return round(Int, median(SVector(w1, w2, w3, w4, w5)))                                                         # weshalb alle diese einzelnen parts? round() wollen wir hoch oder runter runden? weshalb? Int, verstehe ich. median() weshalb exakt diese funktion? SVector hat hier welchen nutzen?
     end
-    # Allgemeiner Pfad für beliebige n_samples (z.B. Parameter-Sweep in Benchmarks):
+    # Allgemeiner Pfad für beliebige n_samples (z.B. Parameter-Sweep in Benchmarks):                                   # verlangsamt das? eh rausnehmen, sobald die beste definition gefunden ist!
     ws = Vector{Int}(undef, max(1, n_samples))
-    @inbounds for k in eachindex(ws)
+    @inbounds for k in eachindex(ws)                                                                                   # schleife wie hier oder ausschreiben besser und oder schenller?
         ws[k] = sample_sojourn_time(rng, x, ε2, N; max_misses=max_misses)
     end
     return round(Int, median!(ws))
@@ -352,13 +352,13 @@ Rückgabe als 4-Tupel `(is_periodic, has_sparse_long_diags, long_lines, mean_dia
     sparse_gap_factor::Float64 = 2.0,
     min_sparse_diags::Int = 2
 ) where {T<:AbstractFloat}
-    # Stack-allokierter Puffer für bis zu 16 Diagonal-IDs (0 Heap-Allokationen!):
+    # Stack-allokierter Puffer für bis zu 16 Diagonal-IDs (0 Heap-Allokationen!):                                                              # hatten wir nicht oben schon nur maximal 5 ID speicherungen?!? wie genau funktioniert das mit dem schnellen und langsamen speicher??
     max_d = clamp(max_diags_check, 3, 16)
-    d_buf = MVector{16, Int}(undef)
+    d_buf = MVector{16, Int}(undef)                                                                                                            # was ist Mvector und Svector und was verbessert das weshalb?
     long_lines = 0
 
     i = N - check_length                  # Oberste Zeile mit mindestens `check_length` Platz nach oben
-    if i < 2
+    if i < 2                                                                                                                                   # weshalb dieser komische check? nötig?
         return false, false, 0, 0.0
     end
     start_col = i - W_soujorn             # Start links der LOI (überspringt LOI-Banddicke W_soujorn >= 3)
@@ -394,14 +394,14 @@ Rückgabe als 4-Tupel `(is_periodic, has_sparse_long_diags, long_lines, mean_dia
                 long_lines += 1
                 d_buf[long_lines] = d_new
 
-                # Sobald >= 3 lange Diagonalen vorliegen, prüfe alle Tripel (d_a, d_b, d_new) mit a < b < long_lines:
-                # Toleriert automatisch bis zu (max_d - 3) Stör-Diagonalen (für max_d = 5 also bis zu 2 Störlinien)!
+                # Sobald >= 3 lange Diagonalen vorliegen, prüfe alle Tripel (d_a, d_b, d_new) mit a < b < long_lines:                                                               # schleife relevant schlechter als ausgeschrieben? max_d sollte auch durch tests festzulegen sein oder? und dann kann man es ausgeschrieben implmeentieren wieder?!
+                # Toleriert automatisch bis zu (max_d - 3) Stör-Diagonalen (für max_d = 5 also bis zu 2 Störlinien)!                                                                # und dann immer nur falls nötig ein neues dx = id in einer afolge an if bedingung abfragen definieren?
                 if long_lines >= 3
                     for a in 1:(long_lines - 2)
                         da = d_buf[a]
                         for b in (a + 1):(long_lines - 1)
                             db = d_buf[b]
-                            if abs((db - da) - (d_new - db)) <= period_equidistance_error
+                            if abs((db - da) - (d_new - db)) <= period_equidistance_error                                                 
                                 # 3 äquidistante lange Diagonalen bestätigt -> streng periodisch!
                                 return true, false, long_lines, Float64(d_new - db)
                             end
@@ -425,7 +425,7 @@ Rückgabe als 4-Tupel `(is_periodic, has_sparse_long_diags, long_lines, mean_dia
     end
 
     # --- Nicht-periodische Auswertung: Liegen spärliche lange Diagonalen vor (z.B. 2-Torus / SNA)? ---
-    scanned_span = max(1, start_col - max(current, min_col) + 1)
+    scanned_span = max(1, start_col - max(current, min_col) + 1)                                                                                   # weshalb nicht nur minus current, statt max(....)+1?
     mean_diag_gap = if long_lines >= 2
         Float64(d_buf[long_lines] - d_buf[1]) / Float64(long_lines - 1)
     elseif long_lines == 1
@@ -437,10 +437,10 @@ Rückgabe als 4-Tupel `(is_periodic, has_sparse_long_diags, long_lines, mean_dia
     # Geometrische Breite einer einzelnen 1D-Box nahe der LOI: Δd_box ≈ N / (2 * B_1D).
     # Ist der mittlere Abstand der langen Diagonalen > sparse_gap_factor * Δd_box (Standard: > 2 * Δd_box = N / B_1D),
     # liegen garantiert ganze leere 1D-Boxen zwischen den Diagonalen -> smi_1D schlägt smi_2D deutlich!
-    box_diag_width = Float64(N) / Float64(2 * max(1, B_1D))
-    has_sparse_long_diags = (long_lines >= min_sparse_diags) && (mean_diag_gap > sparse_gap_factor * box_diag_width)
-
-    return false, has_sparse_long_diags, long_lines, mean_diag_gap
+    box_diag_width = Float64(N) / Float64(2 * max(1, B_1D))                                                                                       # weshalb nicht einfach die box_length (also B_1D?)? was hat es mit box_diag_width = Float64(N) / Float64(2 * max(1, B_1D)) auf sich?
+    has_sparse_long_diags = (long_lines >= min_sparse_diags) && (mean_diag_gap > sparse_gap_factor * box_diag_width)                              # und was ist mit diesem gap factor (mean_diag_gap > sparse_gap_factor * box_diag_width)  ?
+                                                                                                                                                  # kostet uns das viel das an die box_länge zu knüpfen, im Vergleich zu arbiträren lückengrößen, die wir durchtesten udn eine als am besten wählen? 
+    return false, has_sparse_long_diags, long_lines, mean_diag_gap                                                                                # oder gibt es schon wissenschaft, die uns die frage beantworten kann, welche lücke optimal ist und welche abhängigkeiten dieser größe (siehe prompt, dort fordere cih ja schon mit der vollständigen liste der in frage kommenden parameterdefinitionen und ihrer quellen, die beantwortung dieser einen frage)?
 end
 
 
@@ -462,16 +462,16 @@ Prüft, ob (i, j) lokales Distanzminimum in Spalte j über `1..artefact_steps` S
     j::Int,
     d2::T,
     N::Int,
-    artefact_steps::Int = 1
+    artefact_steps::Int = 1                                                                                                                      # nur bis optimaler wert oder abhängigkeit durch tests und oder literatur belegt ist.
 ) where {T<:AbstractFloat}
     # Fast-Path für den Standardfall artefact_steps == 1 (minimale Verzweigung, perfektes Short-Circuiting):
     if artefact_steps == 1
-        # Asymmetrie (`<` unterhalb, `<=` oberhalb) bricht Gleichstände eindeutig (genau 1 Ridge-Gewinner):
-        (i - 1 > j) && (sq_dist_svec(x, i - 1, j) < d2) && return false
-        (i + 1 <= N) && (sq_dist_svec(x, i + 1, j) <= d2) && return false
+        # Asymmetrie (`<` unterhalb, `<=` oberhalb) bricht Gleichstände eindeutig (genau 1 Ridge-Gewinner):                                       # was?? soll heißen beide <= würde gleicheiten übersehen komplett obwohl gleichheiten die nach außen nur größere haben, ja genau den optimalen punkt enthalten müssten? und beide < würde gleicheiten genau so ignorieren? nur asymmetrische bedingungen nehmen eine korrekte wahrheit an einem Rand als is_ridge an?!
+        (i - 1 > j) && (sq_dist_svec(x, i - 1, j) < d2) && return false                                                                           # weshalb ist return false eine bedingung mit &&, dafür dass is_ridge == false, das sollte doch die konsequenz aus den beiden bedingungen davor sein??
+        (i + 1 <= N) && (sq_dist_svec(x, i + 1, j) <= d2) && return false                                                                         # kann man immer in Julia einfach bedingungen hinschrieben und dann && Konsequenz; anstatt von if ? Konsequenz??
         return true
     end
-    # Allgemeiner Pfad für artefact_steps >= 2:
+    # Allgemeiner Pfad für artefact_steps >= 2:                                                                                                   # nur bis optimaler wert oder abhängigkeit durch tests und oder literatur belegt ist.
     @inbounds for step in 1:artefact_steps
         if (i - step > j) && (sq_dist_svec(x, i - step, j) < d2)
             return false
@@ -495,7 +495,7 @@ Eine horizontale Linie im oberen Dreieck ist exakt das Spiegelbild einer vertika
 Die Summe aus oberer vertikaler + oberer horizontaler Verteilung ergibt daher exakt die vertikale (und
 identische horizontale) Verteilung des gesamten symmetrischen N×N Recurrence Plots!
 """
-@inline function sample_vert_horiz_at_seed!(
+@inline function sample_vert_horiz_at_seed!(                                                                                   # ist das alles optimal??
     target_hist::Vector{Float64},
     x::AbstractVector{<:SVector},
     i_start::Int,
@@ -513,8 +513,8 @@ identische horizontale) Verteilung des gesamten symmetrischen N×N Recurrence Pl
     @inbounds for i_dn in (i_start - 1):-1:i_min
         if sq_dist_svec(x, i_dn, j_start) <= ε2; cnt_v += 1; else; break; end
     end
-    @inbounds target_hist[cnt_v] += 1.0 / cnt_v
-
+    @inbounds target_hist[cnt_v] += 1.0 / cnt_v                                                                              
+                                                                                                                              
     # 2. Horizontale Linie im oberen Dreieck (Zeile i_start fest, Spalte j läuft mit j <= i_start - min_dist):
     cnt_h = 1
     @inbounds for j_lt in (j_start - 1):-1:1
@@ -535,7 +535,7 @@ Allokationsfreier 1-Pass-Konvergenzindikator `(max - min) / mean` über den Konv
 """
 @inline function calc_rel_change(window)
     @inbounds mn = mx = sum_val = window[1]
-    @inbounds for i in 2:length(window)
+    @inbounds for i in 2:length(window)                                                                                        # ist die schleife mit den if abfragen besser als einfach minmax() doer wie das nochmal war von window gesamt zu machen und das ganze zu summieren mit sum(window) oder so?
         val = window[i]
         if val < mn; mn = val; end
         if val > mx; mx = val; end
@@ -555,7 +555,7 @@ Einheitliche, saubere Rückgabe-Packfunktion für alle drei Sampler (rand, 1D, 2
 - (false, true)  -> (L_local, H_local, countAll_scaled)
 - (true,  true)  -> (L_local, V_local, copy(V_local), countAll_scaled) [Auto-RP Symmetrie: H_full == V_full]
 """
-@inline function _pack_sampler_return(
+@inline function _pack_sampler_return(                                                                                 # was?? weshalb?? optimal??
     L_local::Vector{Float64},
     VH_local::Vector{Float64},
     countAll_scaled::Int,
@@ -597,11 +597,11 @@ function rand_sample_lfb_svec(
     L_local = zeros(Float64, N)
     need_vh = compute_vertical || compute_horizontal
     # Nur 1 gemeinsames Histogramm VH_local allokieren (0 Speicher bei need_vh == false):
-    VH_local = need_vh ? zeros(Float64, N) : Float64[]
+    VH_local = need_vh ? zeros(Float64, N) : Float64[]                                                                 # nur eins für vertikale und horizontale linien, da beide in summe für die selben rqa werte verwendet werden?
 
     min_dist = apply_correction ? max(1, W_theiler + 1) : 1
     L_tri = N - min_dist
-    if L_tri < 1
+    if L_tri < 1                                                                                                       # nötiger notausgang?
         return _pack_sampler_return(L_local, VH_local, 0, compute_vertical, compute_horizontal)
     end
 
@@ -622,15 +622,15 @@ function rand_sample_lfb_svec(
         # 1. Branchless Triangle-Folding auf dem Rechteck L_tri × (L_tri + 1):
         # Exakt 2 deckungsgleiche Dreiecke ohne Rest -> 0% Ausschuss, 0 Wurzeln, 100% Gleichverteilung!
         a = rand(rng, 1:L_tri)
-        b = rand(rng, 1:(L_tri + 1))
+        b = rand(rng, 1:(L_tri + 1))                                                                            # weshalb +1?
         is_upper = a < b
-        j_start = ifelse(is_upper, a, L_tri + 1 - a)
+        j_start = ifelse(is_upper, a, L_tri + 1 - a)                                                            # wie kommen nochmal diese konkreten gleichungen zustande?
         i_start = ifelse(is_upper, b - 1 + min_dist, L_tri + 1 - b + min_dist)
 
         d2 = sq_dist_svec(x, i_start, j_start)
         if d2 > ε2; continue; end # Weißer Punkt -> nächster Versuch
 
-        # 2. Vertikale/horizontale Strukturen IMMER auf rohem RP (VOR is_ridge!) messen
+        # 2. Vertikale/horizontale Strukturen IMMER auf rohem RP (VOR is_ridge!) messen                         # vertikale und horizontale wird unabhängig von ridge aufgenommen? auch wenn apply_correction true ist?! ja, logisch, da das ja eben die verweildauer ist!?! wenn man diese punkte durch skelettierung ignorieren würde, würde man die vertikalen und horizontalen werte verfälschen!?!
         if need_vh
             sample_vert_horiz_at_seed!(VH_local, x, i_start, j_start, ε2, N, min_dist)
         end
@@ -651,18 +651,18 @@ function rand_sample_lfb_svec(
 
         # 5. Unverzerrte 1/cnt-Gewichtung (cnt * (1/cnt) = 1.0 spart Multiplikation in sum_n2_L)
         weight = 1.0 / cnt
-        @inbounds L_local[cnt] += weight
+        @inbounds L_local[cnt] += weight                                                                      # die L werte haben bei manchen systemen riesen Fehler. was tun? was anpassen an der gewichtung? ist es einfach weil wir die gewichtung nutzen ? kann man was optimeiren?
         count += 1
 
-        is_long = cnt >= 2
-        sum_n2_L += ifelse(is_long, 1.0, 0.0)
-        sum_L2   += ifelse(is_long, weight, 0.0)
+        is_long = cnt >= 2                     
+        sum_n2_L += ifelse(is_long, 1.0, 0.0)                                                                  # = gesamtlänge aller linien länger gleich 2 ?! wie soll das gleich sein, wenn immer nur + 1 gerechnet wird, wenn eine linie länger gleich 2 ist? muss doch + cnt sein?!
+        sum_L2   += ifelse(is_long, weight, 0.0)                                                               # = anzahl der Linien mit länge größer gleich 2?!
 
         # 6. Konvergenzprüfung alle K_conv Linien ab min_samples
         if count == next_conv_check
             next_conv_check += K_conv
-            @inbounds det_ring[ring_idx] = sum_n2_L / count
-            @inbounds l_ring[ring_idx]   = sum_L2 > 0.0 ? (sum_n2_L / sum_L2) : 0.0
+            @inbounds det_ring[ring_idx] = sum_n2_L / count                                                    # count = sum_n_L = gesamtlänge aller linien zusammen ?? ist nicht count einfach die anzahl aller schwarzen Punkte die eine linienverfolgung starten?? und damit ist det hier falsch berechnet und wir müssen noch ein sum_n_L einführen, das sum(n*L_local[n]) entspricht?!? also mit sum_n_L = 0 oben und dann sum_n_L += weight?! wie viel kostet mich das an Zeit? gibt es einen optimaleren Weg??
+            @inbounds l_ring[ring_idx]   = sum_L2 > 0.0 ? (sum_n2_L / sum_L2) : 0.0                            
             ring_idx = ifelse(ring_idx == W_conv, 1, ring_idx + 1)
             history_count += 1
 
@@ -696,17 +696,17 @@ ob ein statistisch gesicherter, zeitlich stationärer reiner Drift vorliegt.
     chi2_far_near_crit::Float64 = 6.635,
     chi2_near_crit::Float64 = 5.991
 )::Bool
-    n_near = n1 + n2 + n3
+    n_near = n1 + n2 + n3                                                                                                  # n = count und h = schwarze = hits ??
     h_near = h1 + h2 + h3
     n_tot  = n0 + n_near
     h_tot  = h0 + h_near
 
-    if h_tot == 0 || h_tot == n_tot || n0 == 0 || n1 == 0 || n2 == 0 || n3 == 0
+    if h_tot == 0 || h_tot == n_tot || n0 == 0 || n1 == 0 || n2 == 0 || n3 == 0                                            # weshalb ist h_tot == n_tot ein ausschlusskriterium? und weshalb ist, dass auch nur ein intervall leer geblieben ist eines? n1 == 0 && n2 == 0 && n3 == 0 würde ich verstehen, aber so??
         return false
     end
 
-    p_far  = h0 / n0
-    p_near = h_near / n_near
+    p_far  = h0 / n0                                                                                                        # = RR_far ?    
+    p_near = h_near / n_near                                                                                                # = RR_near ?
 
     # 1. Praktische Effektstärke: Fernbereich muss deutlich leerer sein als das Nahband
     if p_far >= far_near_ratio_thresh * p_near
@@ -714,14 +714,14 @@ ob ein statistisch gesicherter, zeitlich stationärer reiner Drift vorliegt.
     end
 
     # 2. Statistische Signifikanz Far < Near (2×2 Pearson-χ², df=1, z²-Form):
-    p_tot = h_tot / n_tot
-    chi2_far_near = (Float64(n0) * Float64(n_near) * (p_far - p_near)^2) /
+    p_tot = h_tot / n_tot                                                                                                   # wir haben doch estimated_RR, direkt bevor wir classify_rp_drift anwerfen, in estimate_RR_and_drift_svec bestimmt, weshalb also nochmal berechnen hier??
+    chi2_far_near = (Float64(n0) * Float64(n_near) * (p_far - p_near)^2) /                                                  # = ??, bzw. wo kommt diese formel her und weshalb ist sie optimal hier? und weshalb die ganzen expliziten Float64() ?
                     (Float64(n_tot) * p_tot * (1.0 - p_tot))
     if chi2_far_near < chi2_far_near_crit
         return false
     end
 
-    # 3. Zeitliche Stationarität entlang der LOI (2×3 Pearson-χ², df=2):
+    # 3. Zeitliche Stationarität entlang der LOI (2×3 Pearson-χ², df=2):                                                     # was passiert hier im Folgenden und weshalb notwendig, geschweige denn optimal??
     # Durch diagonal-proportionale Drittelung gilt für JEDES reine Drift-Profil exakt p1 == p2 == p3!
     # Regimewechsel oder zwei getrennte Regime verletzen dies massiv (chi2_near >> crit) -> smi_2D!
     if h_near > 0 && h_near < n_near
@@ -784,13 +784,13 @@ die effektive Rekurrenzrate `estimated_RR` als auch die boolesche Drift-Entschei
         v = ifelse(is_upper, a, L_tri + 1 - a)
         u = ifelse(is_upper, b - 1, L_tri + 1 - b)
 
-        j_start = v
+        j_start = v                                                                                                       # weshalb ergibt das so nochmal sinn und mit u+min_dist nur? und weshalb ist das gleichverteilt?
         i_start = u + min_dist
 
         # 2. Einzige Distanzberechnung pro Probe:
         d2 = sq_dist_svec(x, i_start, j_start)
-        is_hit = (d2 <= ε2) && (!filter_ridge || is_ridge(x, i_start, j_start, d2, N, artefact_steps))
-        hit_int = Int(is_hit)
+        is_hit = (d2 <= ε2) && (!filter_ridge || is_ridge(x, i_start, j_start, d2, N, artefact_steps))                    # aha, in der maske ist filter_ridge = apply_corr && !(compute_horizontal || compute_vertical) oder so, da wir danach richten welche schwarzen punkte für unsere estimated_RR relevant sind?? wie bestimmen wir die finale RR? berücksichtigen wir da auch apply_corr und compute vert und horiz?? wofür benutzen wir estrimate_RR nochmal alles und ergibt das demnach optimal sinn, so apply_corr und compute h und v zu berücksichtigen??
+        hit_int = Int(is_hit)                                                                                             # aber wirrd nicht is_ridge in jedem fall hier ausgeführt, obwohl es das gar nicht muss/sollte um Zeit zu sparen, falls !filter_ridge true ist?!?
 
         # 3. 0-Kosten-Zonen-Zuordnung (reine Ganzzahl-Arithmetik, 0 Divisionen):
         d_shift = u - v
@@ -798,11 +798,11 @@ die effektive Rekurrenzrate `estimated_RR` als auch die boolesche Drift-Entschei
             n0 += 1; h0 += hit_int
         else
             # Diagonal-proportionale Drittelung auf Diagonale d_shift (Länge len_d = L_tri - d_shift):
-            len_d = L_tri - d_shift
-            pos3  = 3 * (v - 1)
+            len_d = L_tri - d_shift                                                                                       # länge der diagonalen?!? weshalb benutzt man die länge der diagonalen für die einteilung in drittel des weit von LOI entfernten Bereichs?? weshalb sollte das optimal sein??
+            pos3  = 3 * (v - 1)                                                                                           # wo kommt das her, weshalb ist das der optimale wert für dieses kriterium?? 
             if pos3 < len_d
                 n1 += 1; h1 += hit_int
-            elseif pos3 < (len_d << 1)
+            elseif pos3 < (len_d << 1)                                                                                    # gilt das nicht nur, wenn das vorige kriterium auch schon gilt? weshalb ergibt das sinn?
                 n2 += 1; h2 += hit_int
             else
                 n3 += 1; h3 += hit_int

@@ -15044,6 +15044,16 @@ und dann fft und was es noch so gäbe für vorauswahl der parameterwerte (chek_l
 ### 03 h : 00 min
 # 01.12.2026
 ### 02 h : 49 min
+# 02.12.2026
+### 00 h : 52 min
+# 03.12.2026
+### 01 h : 07 min 
+# 06.12.2026
+### 01 h : 00 min
+# 07.12.2026
+### 00 h : 30 min 
+# 08.12.2026
+### 01 h : 54 min 
 # 
 ### 
 %
@@ -42484,7 +42494,18 @@ Beantworte so viel wie dein Output Limit zulässt, bzw. du ohne fehler schaffst 
 
 wir hatten eigentlich geklärt, dass das ausführen über windows powershell windPS am optimalsten für die in der BAchelorarbeit verwendeten Ergebnisse ist. würdest du das nochmal anfechten? falls ja, weshalb? und dann will ich das hier C:\Users\Benedict\OneDrive\Dokumente\Phzsik\Bachelor\PIK\Bachelorarbeit\Marwan\Git\BA - Steil\Testis nach diesem extern_windPS_mtbRP7_2 Muster benennen. was muss ich also im code in my_test_big_RP_8.jl anpassen?
 
-to do für mcih:
+GANZ WICHTIG: kommen die beiden smi 1D und 2D routing varianten, nur drift berücksichtigen oder meine ursprüngliche unausgereifte idee mit ratio an langen diagonalen zur RR, überhaupt in Frage alleine in konkurrenz mit drift und gap prüfen? falls nein, dann nimm diese optionen komplett raus bitte, dass wir keine zeit damit verschwenden. sollte es nicht 100% sicher sein, dass dem so ist, dann lass sie drin und wir testen sie.
+
+gib mir bitte eine ausführliche und vollständige und übersichtliche liste oder optimalere Darstellung aller Größen, welche eine abhängigkeit oder einen absoluten wert bekommen müssen und ALLE die dazugehörigen möglichen definitionen (die optimale sollte hervorgehoben oder wenigstens an erster stelle stehend sein) und die Quellen woher diese Werte oder Abhängigkeiten stammen. ich betone ALLE parameter/größen, also auch samplinganzahlen (z.B.: max_searches in rand_sample, samples in estimate_RR_and_drift_svec, d_thresh und damit auch far_zone_frac, das drittelungskonzept in estimate_RR_and_drift_svec, also pos3 und far_near_ratio_thresh, chi2_far_near_crit und so weiter) und sachen die du noch nicht als argumente anpassbar gemacht hattest für my_test_big_RP_8.jl.
+
+der nächste schritt ist dann, dass du genau all diese, die noch fehlen, auch noch als argumente in  my_test_big_RP_9.jl aufnimmst und ncohmal optimierst, falls möglich (schließe Norberts get_hist_diagonal_sampled bitte von den Tests an Klasse 2F 2Torus aus, da der hier wieder viel zu lange braucht. Und falls noch weitere tolle systeme, insbesondere Reale daten möglich sind zu beschaffen, dann lass uns noch mehr systeme hinzufügen, vor allem eben am BEsten noch mehrere Reale systeme!). Kommentiere wieder so ausführlich erklärend wie möglich.
+
+Und als Letztes bitte ich dich, mir die Fragen, welche ich im Code gestellt habe, auch im Code und im selben Kommentar, in dem die Frage steht und auch auskommentiert, zu beantworten. Hierbei musst du, um dein Ouput-Limit nicht komplett zu sprengen, nicht den gesamten code von my_sampling_2 und my_test_big_RP_8 anpassen und mir zum kopieren ausgeben, aber kannst nur die Passagen, in welchen die Fragen auskommentiert stehen, wie beschrieben anpassen und einzeln mir übergeben und ich füge diese dann nahtlos in den Gesamtcode ein.\\
+
+\\
+
+\\\\
+to do:
 welche parameter werte werden wie in my_test_.._8 getestet und woher kommen die unterscheidlichen definitionen? optimierbar? mehr definitionen?
 weshalb vh = true oder false und dann aber v = 1 oder 0 UND h = 1 oder 0 ?? dann trenn doch vh :: bool ?!
 für das neue 2F 2-Torus system muss norbert rausgenommen werden.
@@ -42494,7 +42515,9 @@ in wie vielen gewinnt auto und oder 2D über 1D wie sehr? vlt gesamtbilanz berec
 .csv ist optimal zum ergebnisse speichern und möglichst gut in der Bachelorarbeit, das heißt LaTex (oder ist eine andere methode, sprache oder so besser?), das heißt overleaf (oder sit ein anderer editor besser?) zu verwenden? können wir my_test_big_RP_8 optimieren, entsprechend der fakten zu den eben gestellten fragen und so dass die ergebnisse übersichtlich, schön, aufmerksamkeitserregend, angenehm anzusehen, vielsagend und praktisch, so wie leicht trennbar, dass ich an bestimmten stellen in der bachelorarbeit nur bestimmte ergebnisse direkt in den optimalen editor (vielleicht sagst du mir ja gleich, dass es eine bessere variante als overleaf und LaTex gibt.) einfügen kann oder so!?
 welche RQA-werte gibt es nochmal noch nach den 4 standard? rqa berechner muss optimiert werden und das auch indem optional, mit den entsprechenden bools, welche auch in den samplern verwendet werden und welche, falls vorhanden, nötige ergänzende messwertergreifungen steuern, die ergänzenden rqa werte berechnet werden. in woRP_2 und den samplern.
 Die untershciedlichen 3 1D-2D-Router ein Mal gegeneinander testen und schauen ob die chi2_only (??) oder ratio (??) überhaupt eine chance haben.
-weshalb ist RR von relevanz für 1D oder 2D und sollte hierbei nicht auch correction = true oder false berücksichtigt werden, da dadurch reine RR irrelevanter wird, da davon wohl nur ein bruchteil nicht durch soujorn, theiler und ridge augeschlossen wird?? WOBEI die Frage ist: ist es optimal die drei kriterien in der aktivierung zu berücksichtigen UND in dem sampling (und hierbei jeden punkt oder nur einen startpunkt (wie lösen in woRP_2?)) ODER nur in aktivierung riecht in einer art, einem Ausmaß?? WIE IST ES AKTUELL GELÖST??\\
+weshalb ist RR von relevanz für 1D oder 2D und sollte hierbei nicht auch correction = true oder false berücksichtigt werden, da dadurch reine RR irrelevanter wird, da davon wohl nur ein bruchteil nicht durch soujorn, theiler und ridge augeschlossen wird?? WOBEI die Frage ist: ist es optimal die drei kriterien in der aktivierung zu berücksichtigen UND in dem sampling (und hierbei jeden punkt oder nur einen startpunkt (wie lösen in woRP_2?)) ODER nur in aktivierung riecht in einer art, einem Ausmaß?? WIE IST ES AKTUELL GELÖST??
+Durchgehen und verstehen und Fragen im Code (kommentare im code).
+\\\\
 
 \\
 
